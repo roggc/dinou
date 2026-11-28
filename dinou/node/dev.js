@@ -335,8 +335,7 @@ async function findClientComponents(parsedClientManifest = {}) {
     if (fileUrl.startsWith("file:///")) {
       try {
         const filePath = fileURLToPath(fileUrl);
-        const norm = filePath.replace(/\\/g, "/");
-        if (norm.includes("/out/") || norm.includes("/dist/") || norm.includes("/.dinou/")) continue;
+        if (isProjectInternalOutputPath(filePath)) continue;
         const base = path.basename(filePath);
         if (
           base === "client.jsx" ||
@@ -353,6 +352,41 @@ async function findClientComponents(parsedClientManifest = {}) {
   }
 
   return Array.from(clientFiles);
+}
+
+const normProjectRootForFilter = path.resolve(projectRoot).replace(/\\/g, "/");
+const normProjectRootLowerForFilter =
+  process.platform === "win32"
+    ? normProjectRootForFilter.toLowerCase()
+    : normProjectRootForFilter;
+
+function isProjectInternalOutputPath(rawPathOrUrl) {
+  if (!rawPathOrUrl || typeof rawPathOrUrl !== "string") return false;
+  let candidate = rawPathOrUrl.split("#")[0].split("?")[0];
+  if (candidate.startsWith("file://")) {
+    try {
+      candidate = fileURLToPath(candidate);
+    } catch {
+      candidate = candidate.replace(/^file:\/\/\/?/, "");
+    }
+  }
+  const norm = candidate.replace(/\\/g, "/");
+  const normCmp = process.platform === "win32" ? norm.toLowerCase() : norm;
+  if (normCmp === normProjectRootLowerForFilter) return false;
+  if (normCmp.startsWith(normProjectRootLowerForFilter + "/")) {
+    const rel = norm.slice(normProjectRootForFilter.length + 1);
+    return (
+      rel.startsWith("out/") ||
+      rel.startsWith("dist/") ||
+      rel.startsWith(".dinou/")
+    );
+  }
+  const relClean = norm.replace(/^\.\/+/, "").replace(/^\/+/, "");
+  return (
+    relClean.startsWith("out/") ||
+    relClean.startsWith("dist/") ||
+    relClean.startsWith(".dinou/")
+  );
 }
 
 // Manifest paths and helpers
@@ -423,15 +457,9 @@ async function updateManifestsState(options = {}) {
   if (rawClient) {
     const cleanClient = {};
     for (const [k, v] of Object.entries(rawClient)) {
-      const normK = k.replace(/\\/g, "/");
-      const normId = (v?.id || "").replace(/\\/g, "/");
       if (
-        normK.includes("/out/") ||
-        normK.includes("/dist/") ||
-        normK.includes("/.dinou/") ||
-        normId.includes("/out/") ||
-        normId.includes("/dist/") ||
-        normId.includes("/.dinou/")
+        isProjectInternalOutputPath(k) ||
+        isProjectInternalOutputPath(v?.id || "")
       ) {
         continue;
       }
@@ -502,8 +530,7 @@ async function updateManifestsState(options = {}) {
   let linkEntry = null;
   let redirectEntry = null;
   for (const [k, v] of Object.entries(parsedClientManifest)) {
-    const norm = k.replace(/\\/g, "/");
-    if (norm.includes("/out/") || norm.includes("/dist/") || norm.includes("/.dinou/")) continue;
+    if (isProjectInternalOutputPath(k)) continue;
     if (k.includes("/core/link.jsx") || k.includes("dinouLink")) {
       if (v?.id) { resolvedLinkChunkId = v.id; linkEntry = v; }
     }
@@ -3177,7 +3204,7 @@ async function applyServerPlugins(serverInstance) {
 // HTTP Server
 const server = http.createServer(async (req, res) => {
   try {
-    if (res.writableEnded || res.headersSent) {
+    if (res.writableEnded || res.headersSent || res.destroyed) {
       return;
     }
 
@@ -3508,6 +3535,8 @@ const server = http.createServer(async (req, res) => {
       const errMsg = (err?.message || String(err)).replace(/</g, "&lt;").replace(/>/g, "&gt;");
       const errStack = (err?.stack || "").replace(/</g, "&lt;").replace(/>/g, "&gt;");
       res.end(`<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Dinou Dev Error</title></head><body style="margin:0;background:#fff1f2;padding:20px;"><div style="font-family:system-ui,-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;padding:32px;max-width:960px;margin:40px auto;background-color:#fff1f2;border:1px solid #fecdd3;border-radius:12px;color:#9f1239;box-shadow:0 10px 25px -5px rgba(0,0,0,0.1);"><div style="display:flex;align-items:center;gap:10px;margin-bottom:12px;"><span style="background:#e11d48;color:white;padding:2px 8px;border-radius:9999px;font-size:12px;font-weight:bold;">Dinou Dev Error</span><h2 style="margin:0;font-size:1.25rem;font-weight:700;color:#881337;">${errMsg}</h2></div><p style="margin:0 0 16px 0;font-size:0.875rem;color:#9f1239;line-height:1.5;">An unhandled error occurred in the dev server request handler.</p>${errStack ? `<pre style="background:#0f172a;color:#f8fafc;padding:16px;border-radius:8px;overflow-x:auto;font-size:0.8125rem;line-height:1.6;font-family:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;">${errStack}</pre>` : ""}</div></body></html>`);
+    } else if (!res.writableEnded && !res.destroyed) {
+      res.end();
     }
   }
 });
