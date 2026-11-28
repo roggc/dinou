@@ -51,6 +51,35 @@ if (!globalThis[INFLIGHT_KEY]) {
 }
 const inflightSlotRenders = globalThis[INFLIGHT_KEY];
 
+const CF_INFLIGHT_MARKER = Symbol.for("dinou.slot.cf.inflight");
+
+function createCfInflightMarker() {
+  return {
+    [CF_INFLIGHT_MARKER]: true,
+    done: false,
+    serialized: null,
+    failed: false,
+  };
+}
+
+async function waitForInflightSlotEntry(entry) {
+  if (!entry) return null;
+  if (entry[CF_INFLIGHT_MARKER]) {
+    // Cloudflare Workers (workerd) forbids awaiting a Promise tied to another
+    // request's I/O context (timers, KV, ASSETS.fetch). Poll with this request's
+    // own local timer until the leader publishes the serialized payload.
+    const deadline = Date.now() + 10000;
+    while (!entry.done && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    if (entry.done && !entry.failed && typeof entry.serialized === "string") {
+      return deserializeJSX(entry.serialized);
+    }
+    throw new Error("In-flight Cloudflare slot render did not complete");
+  }
+  return await entry;
+}
+
 const SLOT_GEN_KEY = Symbol.for("dinou.slot.render.generation");
 if (!globalThis[SLOT_GEN_KEY]) {
   globalThis[SLOT_GEN_KEY] = new Map();
@@ -79,6 +108,81 @@ if (!globalThis[SLOT_REGISTRY_KEY]) {
   globalThis[SLOT_REGISTRY_KEY] = new Map();
 }
 const slotRegistry = globalThis[SLOT_REGISTRY_KEY];
+
+const MAX_SLOT_REGISTRY_ENTRIES = Math.max(
+  16,
+  Number(process.env.DINOU_MAX_SLOT_REGISTRY_ENTRIES) || 1000
+);
+const MAX_SLOT_ROUTE_KEYS_PER_SLOT = 100;
+const MAX_RECENT_FRESH_SLOTS = Math.max(
+  16,
+  Number(process.env.DINOU_MAX_RECENT_FRESH_SLOTS) || 256
+);
+const RECENT_FRESH_SLOT_TTL_MS = 500;
+const MAX_SLOT_GENERATIONS = Math.max(
+  64,
+  Number(process.env.DINOU_MAX_SLOT_GENERATIONS) || 2000
+);
+
+function setBoundedSlotRegistry(slotId, entry) {
+  if (slotRegistry.has(slotId)) {
+    slotRegistry.delete(slotId);
+  }
+  slotRegistry.set(slotId, entry);
+  while (slotRegistry.size > MAX_SLOT_REGISTRY_ENTRIES) {
+    const oldestKey = slotRegistry.keys().next().value;
+    if (oldestKey === undefined || oldestKey === slotId) break;
+    slotRegistry.delete(oldestKey);
+  }
+}
+
+function touchSlotRegistry(slotId) {
+  if (!slotRegistry.has(slotId)) return undefined;
+  const entry = slotRegistry.get(slotId);
+  slotRegistry.delete(slotId);
+  slotRegistry.set(slotId, entry);
+  return entry;
+}
+
+function sweepExpiredRecentFreshSlotRenders(now = Date.now()) {
+  for (const [k, v] of recentFreshSlotRenders.entries()) {
+    if (!v || now - v.timestamp >= RECENT_FRESH_SLOT_TTL_MS) {
+      recentFreshSlotRenders.delete(k);
+    } else {
+      break;
+    }
+  }
+}
+
+function setRecentFreshSlotRender(key, entry) {
+  const now = entry?.timestamp || Date.now();
+  sweepExpiredRecentFreshSlotRenders(now);
+  if (recentFreshSlotRenders.has(key)) {
+    recentFreshSlotRenders.delete(key);
+  }
+  recentFreshSlotRenders.set(key, entry);
+  while (recentFreshSlotRenders.size > MAX_RECENT_FRESH_SLOTS) {
+    const oldestKey = recentFreshSlotRenders.keys().next().value;
+    if (oldestKey === undefined || oldestKey === key) break;
+    recentFreshSlotRenders.delete(oldestKey);
+  }
+}
+
+function bumpSlotRenderGeneration(storageKey) {
+  const nextGen = (slotRenderGenerations.get(storageKey) || 0) + 1;
+  if (slotRenderGenerations.has(storageKey)) {
+    slotRenderGenerations.delete(storageKey);
+  }
+  slotRenderGenerations.set(storageKey, nextGen);
+  if (slotRenderGenerations.size > MAX_SLOT_GENERATIONS) {
+    for (const key of slotRenderGenerations.keys()) {
+      if (slotRenderGenerations.size <= MAX_SLOT_GENERATIONS) break;
+      if (key === storageKey || inflightSlotRenders.has(key)) continue;
+      slotRenderGenerations.delete(key);
+    }
+  }
+  return nextGen;
+}
 
 const DISCOVERING_SLOTS_KEY = Symbol.for("dinou.slot.discovering");
 if (!globalThis[DISCOVERING_SLOTS_KEY]) {
@@ -814,9 +918,17 @@ async function DinouCacheSlot(props) {
       : new Set();
   const currentSlotRouteKey = normalizeSlotRouteKey(reqCtxInitial?.req?.path);
   if (currentSlotRouteKey !== null) {
+    if (slotRouteKeys.has(currentSlotRouteKey)) {
+      slotRouteKeys.delete(currentSlotRouteKey);
+    }
     slotRouteKeys.add(currentSlotRouteKey);
+    while (slotRouteKeys.size > MAX_SLOT_ROUTE_KEYS_PER_SLOT) {
+      const oldestRoute = slotRouteKeys.values().next().value;
+      if (oldestRoute === undefined) break;
+      slotRouteKeys.delete(oldestRoute);
+    }
   }
-  slotRegistry.set(slotId, {
+  setBoundedSlotRegistry(slotId, {
     render: async () => {
       return await runSlotScope(async () => {
         const childElement = typeof children === "function" ? await children() : children;
@@ -1013,19 +1125,21 @@ async function DinouCacheSlot(props) {
 
   // 2. Cache MISS or expired TTL: Deduplicate synchronous render
   if (inflightSlotRenders.has(storageKey)) {
-    const existingPromise = inflightSlotRenders.get(storageKey);
+    const existingEntry = inflightSlotRenders.get(storageKey);
     if (shouldStreamSlotInSuspense) {
       commitSlotTags(slotTagsToCommit);
-      const dedupedStreamPromise = existingPromise.then(async (deduped) => {
-        return await asyncRenderJSXToClientJSX(wrapWithBoundary(deduped, true));
-      });
+      const dedupedStreamPromise = waitForInflightSlotEntry(existingEntry).then(
+        async (deduped) => {
+          return await asyncRenderJSXToClientJSX(wrapWithBoundary(deduped, true));
+        }
+      );
       dedupedStreamPromise.catch(() => {});
       return React.createElement(DinouDeferredSlotStream, {
         promise: dedupedStreamPromise,
       });
     }
     try {
-      const deduped = await existingPromise;
+      const deduped = await waitForInflightSlotEntry(existingEntry);
       commitSlotTags(slotTagsToCommit);
       return wrapWithBoundary(deduped, !isPprBuildActive());
     } catch (e) {}
@@ -1039,50 +1153,67 @@ async function DinouCacheSlot(props) {
   const isPprShellBuild =
     !isSlotEndpointReq && !reqCtxForMeta?._isPprRuntimeResume;
 
+  const useCfMarker = isCloudflareWorkersRuntime();
+  const cfSlotMarker = useCfMarker ? createCfInflightMarker() : null;
+
   const renderPromise = (async () => {
-    const resolved = await runInCachedSlot(
-      async () => {
-        const childElement = typeof children === "function" ? await children() : children;
-        return await asyncRenderJSXToClientJSX(childElement);
-      },
-      { cached: true, slotId }
-    );
-    const serialized = serializeJSX(resolved);
+    try {
+      const resolved = await runInCachedSlot(
+        async () => {
+          const childElement = typeof children === "function" ? await children() : children;
+          return await asyncRenderJSXToClientJSX(childElement);
+        },
+        { cached: true, slotId }
+      );
+      const serialized = serializeJSX(resolved);
 
-    const slotMeta = {
-      tags: allTags,
-      revalidate: typeof revalidate === "number" ? revalidate : undefined,
-      generatedAt: Date.now(),
-      slotId,
-      inStaticShell: Boolean(isPprShellBuild || cached?.metadata?.inStaticShell),
-      inStaticSuspense: Boolean(inPprSuspense || cached?.metadata?.inStaticSuspense),
-    };
+      const slotMeta = {
+        tags: allTags,
+        revalidate: typeof revalidate === "number" ? revalidate : undefined,
+        generatedAt: Date.now(),
+        slotId,
+        inStaticShell: Boolean(isPprShellBuild || cached?.metadata?.inStaticShell),
+        inStaticSuspense: Boolean(inPprSuspense || cached?.metadata?.inStaticSuspense),
+      };
 
-    const persistSlot = async () => {
-      try {
-        await storage.set(storageKey, serialized, slotMeta);
-        if (!storage.baseDir) {
-          try {
-            await storage.set(`slots/${slotId}/slot.metadata.json`, JSON.stringify(slotMeta));
-          } catch (metaErr) {}
+      const persistSlot = async () => {
+        try {
+          await storage.set(storageKey, serialized, slotMeta);
+          if (!storage.baseDir) {
+            try {
+              await storage.set(`slots/${slotId}/slot.metadata.json`, JSON.stringify(slotMeta));
+            } catch (metaErr) {}
+          }
+        } catch (err) {
+          console.error(`[DinouCacheSlot] Failed to write cache for slot "${slotId}":`, err);
         }
-      } catch (err) {
-        console.error(`[DinouCacheSlot] Failed to write cache for slot "${slotId}":`, err);
-      }
-    };
+      };
 
-    if (inPprSuspense) {
-      if (!deferPprSuspenseEffect(persistSlot)) {
+      if (inPprSuspense) {
+        if (!deferPprSuspenseEffect(persistSlot)) {
+          await persistSlot();
+        }
+      } else {
         await persistSlot();
       }
-    } else {
-      await persistSlot();
-    }
 
-    return deserializeJSX(serialized);
+      if (cfSlotMarker) {
+        cfSlotMarker.serialized = serialized;
+      }
+      return deserializeJSX(serialized);
+    } catch (err) {
+      if (cfSlotMarker) {
+        cfSlotMarker.failed = true;
+      }
+      throw err;
+    } finally {
+      if (cfSlotMarker) {
+        cfSlotMarker.done = true;
+      }
+    }
   })();
 
-  inflightSlotRenders.set(storageKey, renderPromise);
+  inflightSlotRenders.set(storageKey, cfSlotMarker || renderPromise);
   if (shouldStreamSlotInSuspense) {
     commitSlotTags(slotTagsToCommit);
     const streamPromise = (async () => {
@@ -1359,7 +1490,9 @@ async function getSlotJSX(slotId, options = {}) {
 
   if (!isEarlyNoCache && inflightSlotRenders.has(earlyInflightKey)) {
     try {
-      const deduped = await inflightSlotRenders.get(earlyInflightKey);
+      const deduped = await waitForInflightSlotEntry(
+        inflightSlotRenders.get(earlyInflightKey)
+      );
       return await refreshNestedSlotsInTree(deduped, targetId, options);
     } catch (e) {}
   }
@@ -1532,14 +1665,23 @@ async function getSlotJSX(slotId, options = {}) {
                     // If the route itself throws an error (rendering error.tsx), discover
                     // any <DinouCacheSlot> mounted inside the route's error.tsx boundary!
                     try {
+                      const isSlotErrDev =
+                        process.env.DINOU_DEV === "true" ||
+                        (typeof globalThis !== "undefined" && Boolean(globalThis.__DINOU_DEV__)) ||
+                        process.env.NODE_ENV !== "production";
                       const errJsx = await getErrorJSX(
                         options.currentPath,
                         {},
                         {
-                          message: routeErr?.message || "Error",
+                          message: isSlotErrDev
+                            ? (routeErr?.message || "Error")
+                            : "An error occurred in the Server Components render",
                           name: routeErr?.name || "Error",
+                          ...(typeof routeErr?.digest === "string"
+                            ? { digest: routeErr.digest }
+                            : {}),
                         },
-                        false,
+                        isSlotErrDev,
                         {}
                       );
                       if (errJsx) {
@@ -1582,7 +1724,7 @@ async function getSlotJSX(slotId, options = {}) {
   storageKey = `slots/${targetId}/slot.json`;
 
   if (slotRegistry.has(targetId)) {
-    const entry = slotRegistry.get(targetId);
+    const entry = touchSlotRegistry(targetId);
     const isEntryNoCache =
       typeof entry.revalidate === "number" && entry.revalidate < 1;
     const reqUrl = String(options.req?.url || "");
@@ -1593,8 +1735,12 @@ async function getSlotJSX(slotId, options = {}) {
     const inflightKey = options.fresh ? stampedeKey : storageKey;
     try {
       if (!isEntryNoCache && inflightSlotRenders.has(inflightKey)) {
-        const deduped = await inflightSlotRenders.get(inflightKey);
-        return await refreshNestedSlotsInTree(deduped, targetId, options);
+        try {
+          const deduped = await waitForInflightSlotEntry(
+            inflightSlotRenders.get(inflightKey)
+          );
+          return await refreshNestedSlotsInTree(deduped, targetId, options);
+        } catch (e) {}
       }
 
       if (
@@ -1604,67 +1750,84 @@ async function getSlotJSX(slotId, options = {}) {
         recentFreshSlotRenders.has(stampedeKey)
       ) {
         const recent = recentFreshSlotRenders.get(stampedeKey);
-        if (recent && Date.now() - recent.timestamp < 500 && recent.serialized) {
+        if (recent && Date.now() - recent.timestamp < RECENT_FRESH_SLOT_TTL_MS && recent.serialized) {
           recent.timestamp = Date.now();
+          setRecentFreshSlotRender(stampedeKey, recent);
           const restored = deserializeJSX(recent.serialized);
           return await refreshNestedSlotsInTree(restored, targetId, options);
         }
         recentFreshSlotRenders.delete(stampedeKey);
       }
 
-      const renderGen = (slotRenderGenerations.get(storageKey) || 0) + 1;
-      slotRenderGenerations.set(storageKey, renderGen);
+      const renderGen = bumpSlotRenderGeneration(storageKey);
       const isLatestGen = () => slotRenderGenerations.get(storageKey) === renderGen;
 
+      const useCfMarker = isCloudflareWorkersRuntime();
+      const cfRenderMarker = !isEntryNoCache && useCfMarker ? createCfInflightMarker() : null;
+
       const renderPromise = (async () => {
-        const resolved = await entry.render();
-        const serialized = serializeJSX(resolved);
-        if (!isEntryNoCache && options.fresh && hasHttpRequest && isLatestGen()) {
-          recentFreshSlotRenders.set(stampedeKey, {
-            timestamp: Date.now(),
-            serialized,
-          });
-        }
-        if (storage && !isEntryNoCache && isLatestGen()) {
-          const revalStateRef =
-            typeof globalThis !== "undefined"
-              ? globalThis[Symbol.for("dinou.reval.queue.state")]
-              : null;
-          const nextSlotGenAt = Math.max(
-            Date.now(),
-            Number(cached?.metadata?.generatedAt || 0) + 1,
-            Number(revalStateRef?.lastGenTime || 0) + 1
-          );
-          if (revalStateRef && nextSlotGenAt > (revalStateRef.lastGenTime || 0)) {
-            revalStateRef.lastGenTime = nextSlotGenAt;
+        try {
+          const resolved = await entry.render();
+          const serialized = serializeJSX(resolved);
+          if (!isEntryNoCache && options.fresh && hasHttpRequest && isLatestGen()) {
+            setRecentFreshSlotRender(stampedeKey, {
+              timestamp: Date.now(),
+              serialized,
+            });
           }
-          const freshSlotMeta = {
-            tags: entry.tags,
-            revalidate: entry.revalidate,
-            generatedAt: nextSlotGenAt,
-            slotId: targetId,
-            inStaticShell: Boolean(cached?.metadata?.inStaticShell),
-            inStaticSuspense: Boolean(cached?.metadata?.inStaticSuspense),
-          };
-          await storage.set(storageKey, serialized, freshSlotMeta);
-          if (!storage.baseDir) {
-            try {
-              await storage.set(`slots/${targetId}/slot.metadata.json`, JSON.stringify(freshSlotMeta));
-            } catch (metaErr) {}
+          if (storage && !isEntryNoCache && isLatestGen()) {
+            const revalStateRef =
+              typeof globalThis !== "undefined"
+                ? globalThis[Symbol.for("dinou.reval.queue.state")]
+                : null;
+            const nextSlotGenAt = Math.max(
+              Date.now(),
+              Number(cached?.metadata?.generatedAt || 0) + 1,
+              Number(revalStateRef?.lastGenTime || 0) + 1
+            );
+            if (revalStateRef && nextSlotGenAt > (revalStateRef.lastGenTime || 0)) {
+              revalStateRef.lastGenTime = nextSlotGenAt;
+            }
+            const freshSlotMeta = {
+              tags: entry.tags,
+              revalidate: entry.revalidate,
+              generatedAt: nextSlotGenAt,
+              slotId: targetId,
+              inStaticShell: Boolean(cached?.metadata?.inStaticShell),
+              inStaticSuspense: Boolean(cached?.metadata?.inStaticSuspense),
+            };
+            await storage.set(storageKey, serialized, freshSlotMeta);
+            if (!storage.baseDir) {
+              try {
+                await storage.set(`slots/${targetId}/slot.metadata.json`, JSON.stringify(freshSlotMeta));
+              } catch (metaErr) {}
+            }
+          }
+          if (!isEntryNoCache && options.fresh && hasHttpRequest && isLatestGen()) {
+            setRecentFreshSlotRender(stampedeKey, {
+              timestamp: Date.now(),
+              serialized,
+            });
+          }
+          if (cfRenderMarker) {
+            cfRenderMarker.serialized = serialized;
+          }
+          return deserializeJSX(serialized);
+        } catch (err) {
+          if (cfRenderMarker) {
+            cfRenderMarker.failed = true;
+          }
+          throw err;
+        } finally {
+          if (cfRenderMarker) {
+            cfRenderMarker.done = true;
           }
         }
-        if (!isEntryNoCache && options.fresh && hasHttpRequest && isLatestGen()) {
-          recentFreshSlotRenders.set(stampedeKey, {
-            timestamp: Date.now(),
-            serialized,
-          });
-        }
-        return deserializeJSX(serialized);
       })();
 
       let restored;
       if (!isEntryNoCache) {
-        inflightSlotRenders.set(inflightKey, renderPromise);
+        inflightSlotRenders.set(inflightKey, cfRenderMarker || renderPromise);
       }
       try {
         restored = await renderPromise;

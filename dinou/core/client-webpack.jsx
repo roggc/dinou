@@ -32,11 +32,93 @@ import {
 // ====================================================================
 // 1. GLOBAL STATE (Outside the component)
 // ====================================================================
+const MAX_CLIENT_PAGE_CACHE_ENTRIES = 50;
+const MAX_CLIENT_LAYOUT_CACHE_ENTRIES = 50;
+const MAX_CLIENT_SCROLL_CACHE_ENTRIES = 100;
+
 const pageCache = new Map();
 const layoutCache = new Map();
 const scrollCache = new Map();
+if (typeof window !== "undefined") {
+  window.__DINOU_PAGE_CACHE__ = pageCache;
+  window.__DINOU_LAYOUT_CACHE__ = layoutCache;
+  window.__DINOU_SCROLL_CACHE__ = scrollCache;
+}
+
+const getMaxClientCacheEntries = (defaultMax) => {
+  if (typeof window !== "undefined") {
+    const custom = Number(window.__DINOU_MAX_CLIENT_CACHE_ENTRIES__);
+    if (Number.isFinite(custom) && custom > 0) {
+      return Math.floor(custom);
+    }
+  }
+  return defaultMax;
+};
 
 const getCurrentRoute = () => window.location.pathname + window.location.search;
+
+const getBoundedCacheEntry = (cache, key) => {
+  if (!cache.has(key)) return undefined;
+  const value = cache.get(key);
+  cache.delete(key);
+  cache.set(key, value);
+  return value;
+};
+
+const setBoundedPageCache = (key, value) => {
+  if (pageCache.has(key)) {
+    pageCache.delete(key);
+  }
+  pageCache.set(key, value);
+  const maxEntries = getMaxClientCacheEntries(MAX_CLIENT_PAGE_CACHE_ENTRIES);
+  if (pageCache.size <= maxEntries) return;
+  const activeRoute = typeof window !== "undefined" ? getCurrentRoute() : "";
+  for (const existingKey of pageCache.keys()) {
+    if (pageCache.size <= maxEntries) break;
+    if (existingKey === key || existingKey === activeRoute) continue;
+    pageCache.delete(existingKey);
+    erroredPageCacheKeys.delete(existingKey);
+    volatilePageCacheKeys.delete(existingKey);
+  }
+};
+
+const setBoundedLayoutCache = (key, value) => {
+  if (layoutCache.has(key)) {
+    layoutCache.delete(key);
+  }
+  layoutCache.set(key, value);
+  const maxEntries = getMaxClientCacheEntries(MAX_CLIENT_LAYOUT_CACHE_ENTRIES);
+  if (layoutCache.size <= maxEntries) return;
+  let activeLayoutCacheKey = null;
+  if (typeof window !== "undefined") {
+    const activeLKey = getLayoutKey(window.location.pathname);
+    activeLayoutCacheKey = activeLKey
+      ? isStaticExportMode()
+        ? activeLKey
+        : `${activeLKey}${window.location.search || ""}`
+      : null;
+  }
+  for (const existingKey of layoutCache.keys()) {
+    if (layoutCache.size <= maxEntries) break;
+    if (existingKey === key || existingKey === activeLayoutCacheKey) continue;
+    layoutCache.delete(existingKey);
+    erroredLayoutCacheKeys.delete(existingKey);
+    volatileLayoutCacheKeys.delete(existingKey);
+  }
+};
+
+const setBoundedScrollCache = (key, value) => {
+  if (scrollCache.has(key)) {
+    scrollCache.delete(key);
+  }
+  scrollCache.set(key, value);
+  const maxEntries = MAX_CLIENT_SCROLL_CACHE_ENTRIES;
+  while (scrollCache.size > maxEntries) {
+    const oldestKey = scrollCache.keys().next().value;
+    if (oldestKey === undefined || oldestKey === key) break;
+    scrollCache.delete(oldestKey);
+  }
+};
 
 const scrollToCurrentHash = (rawHash = typeof window !== "undefined" ? window.location.hash : "") => {
   if (!rawHash) return false;
@@ -330,16 +412,43 @@ const isNavigationAbortError = (err) => {
   const msg = typeof err === "object" ? String(err.message || "") : String(err);
   return (
     name === "AbortError" ||
-    /^(?:Load failed|Failed to fetch|NetworkError|The operation was aborted|Error in input stream)/i.test(
+    /^(?:Load failed|Failed to fetch|NetworkError|The operation was aborted|Error in input stream|Connection closed)/i.test(
       msg.trim()
     ) ||
-    /____rsc_[a-z_]+____.*due to access control checks/i.test(msg)
+    /____(?:rsc_[a-z_]+|server_function)____.*due to access control checks/i.test(msg)
   );
+};
+
+const activeClientFetchControllers = new Set();
+
+const abortAwareFetch = (url, init = {}) => {
+  if (isStaticExportUnloading()) {
+    return new Promise(() => {});
+  }
+  const controller =
+    typeof AbortController !== "undefined" ? new AbortController() : null;
+  if (controller) {
+    activeClientFetchControllers.add(controller);
+  }
+  return fetch(url, {
+    ...init,
+    signal: controller ? controller.signal : init.signal,
+  }).finally(() => {
+    if (controller) {
+      activeClientFetchControllers.delete(controller);
+    }
+  });
 };
 
 if (typeof window !== "undefined") {
   const markDocumentUnloading = () => {
     window.__DINOU_STATIC_EXPORT_UNLOADING__ = true;
+    for (const controller of activeClientFetchControllers) {
+      try {
+        controller.abort();
+      } catch {}
+    }
+    activeClientFetchControllers.clear();
   };
   window.addEventListener("beforeunload", markDocumentUnloading);
   window.addEventListener("pagehide", markDocumentUnloading);
@@ -467,15 +576,42 @@ const wrapAbortSafeResponse = (res) => {
   });
 };
 
+const sanitizeRedirectUrl = (candidate) => {
+  if (typeof candidate !== "string" || candidate.length === 0) return null;
+  if (/[\u0000-\u001F\u007F]/.test(candidate)) return null;
+  if (candidate !== candidate.trim()) return null;
+  if (candidate.startsWith("/")) {
+    if (/^\/[\/\\]/.test(candidate)) return null;
+    const pathOnly = candidate.split("?")[0].split("#")[0];
+    if (pathOnly.includes("\\")) return null;
+    try {
+      const parsed = new URL(candidate, "http://dinou.invalid");
+      return parsed.origin === "http://dinou.invalid" ? candidate : null;
+    } catch {
+      return null;
+    }
+  }
+  if (/^https?:\/\//i.test(candidate)) {
+    try {
+      const parsed = new URL(candidate);
+      if ((parsed.protocol === "http:" || parsed.protocol === "https:") && parsed.hostname) {
+        return candidate;
+      }
+    } catch {}
+  }
+  return null;
+};
+
 const executeRscRedirect = (redirectUrl) => {
   if (!redirectUrl || typeof window === "undefined") return;
-  if (/^https?:\/\//i.test(redirectUrl) || !window.__DINOU_ROUTER_NAVIGATE__) {
+  const safeTarget = sanitizeRedirectUrl(redirectUrl) || "/";
+  if (/^https?:\/\//i.test(safeTarget) || !window.__DINOU_ROUTER_NAVIGATE__) {
     window.__DINOU_STATIC_EXPORT_UNLOADING__ = true;
-    window.location.href = redirectUrl;
+    window.location.href = safeTarget;
     return;
   }
-  if (getCurrentRoute() !== redirectUrl) {
-    window.__DINOU_ROUTER_NAVIGATE__(redirectUrl, { replace: true });
+  if (getCurrentRoute() !== safeTarget) {
+    window.__DINOU_ROUTER_NAVIGATE__(safeTarget, { replace: true });
   }
 };
 
@@ -580,7 +716,7 @@ const fetchWithInitialHydrationRetry = (fetchOnce, isInitialHydration) => {
 const getPagePayload = (route, isPrefetch = false, version = 0) => {
   const url = route.split("::")[0].split("#")[0] || "/";
   if (pageCache.has(url)) {
-    return pageCache.get(url);
+    return getBoundedCacheEntry(pageCache, url);
   }
 
   const staticExport = isStaticExportMode();
@@ -592,7 +728,7 @@ const getPagePayload = (route, isPrefetch = false, version = 0) => {
       },
     });
     pendingPromise.catch(() => {});
-    pageCache.set(url, pendingPromise);
+    setBoundedPageCache(url, pendingPromise);
     return pendingPromise;
   }
   let payloadUrl;
@@ -632,7 +768,7 @@ const getPagePayload = (route, isPrefetch = false, version = 0) => {
     }
   }
   const fetchPageOnce = () =>
-    fetch(payloadUrl, {
+    abortAwareFetch(payloadUrl, {
       cache: staticExport && !version ? "default" : "no-store",
     });
   const fetchPromise = inlineRes
@@ -697,7 +833,7 @@ const getPagePayload = (route, isPrefetch = false, version = 0) => {
   );
 
   promise.catch(() => {});
-  pageCache.set(url, promise);
+  setBoundedPageCache(url, promise);
   return promise;
 };
 
@@ -706,7 +842,7 @@ const getLayoutPayload = (layoutKey, searchPart = "", version = 0) => {
   const staticExport = isStaticExportMode();
   const cacheKey = staticExport ? layoutKey : `${layoutKey}${searchPart}`;
   if (layoutCache.has(cacheKey)) {
-    return layoutCache.get(cacheKey);
+    return getBoundedCacheEntry(layoutCache, cacheKey);
   }
   if (isStaticExportUnloading()) {
     const pendingPromise = createFromFetch(new Promise(() => {}), {
@@ -716,7 +852,7 @@ const getLayoutPayload = (layoutKey, searchPart = "", version = 0) => {
       },
     });
     pendingPromise.catch(() => {});
-    layoutCache.set(cacheKey, pendingPromise);
+    setBoundedLayoutCache(cacheKey, pendingPromise);
     return pendingPromise;
   }
 
@@ -742,7 +878,7 @@ const getLayoutPayload = (layoutKey, searchPart = "", version = 0) => {
 
   const inlineRes = isInitialHydration && !version ? consumeInlineRscResponse("L") : null;
   const fetchLayoutOnce = () =>
-    fetch(layoutUrl, {
+    abortAwareFetch(layoutUrl, {
       cache: staticExport && !version ? "default" : "no-store",
     });
   const fetchPromise = inlineRes
@@ -810,7 +946,7 @@ const getLayoutPayload = (layoutKey, searchPart = "", version = 0) => {
   );
 
   promise.catch(() => {});
-  layoutCache.set(cacheKey, promise);
+  setBoundedLayoutCache(cacheKey, promise);
   return promise;
 };
 
@@ -818,15 +954,18 @@ const getErrorRSCPayload = (route, error) => {
   if (isStaticExportMode() || isStaticExportUnloading()) {
     return null;
   }
+  if (isNavigationAbortError(error)) {
+    return new Promise(() => {});
+  }
   const url = route.split("::")[0];
   const cacheKey = `error::${url}::${error.message || String(error)}`;
   if (pageCache.has(cacheKey)) {
-    return pageCache.get(cacheKey);
+    return getBoundedCacheEntry(pageCache, cacheKey);
   }
 
   const payloadUrl = "/____rsc_payload_error____" + url;
   const promise = createFromFetch(
-    fetch(payloadUrl, {
+    abortAwareFetch(payloadUrl, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
@@ -835,6 +974,7 @@ const getErrorRSCPayload = (route, error) => {
         error: {
           message: error.message || "Unknown Error",
           name: error.name,
+          ...(typeof error.digest === "string" ? { digest: error.digest } : {}),
           stack: error.stack,
         },
       }),
@@ -846,12 +986,7 @@ const getErrorRSCPayload = (route, error) => {
         if (res.headers.has("x-rsc-redirect")) {
           const redirectUrl = res.headers.get("x-rsc-redirect");
           pageCache.delete(cacheKey);
-          if (window.__DINOU_ROUTER_NAVIGATE__) {
-            window.__DINOU_ROUTER_NAVIGATE__(redirectUrl, { replace: true });
-          } else {
-            window.__DINOU_STATIC_EXPORT_UNLOADING__ = true;
-            window.location.href = redirectUrl;
-          }
+          executeRscRedirect(redirectUrl);
           return new Promise(() => {});
         }
         return res;
@@ -871,7 +1006,7 @@ const getErrorRSCPayload = (route, error) => {
     }
   );
   promise.catch(() => {});
-  pageCache.set(cacheKey, promise);
+  setBoundedPageCache(cacheKey, promise);
   return promise;
 };
 
@@ -886,7 +1021,7 @@ const fetchSlotRSC = (slotId, options = {}) => {
   const slotSeq = (window.__DINOU_SLOT_SEQ__ = (window.__DINOU_SLOT_SEQ__ || 0) + 1);
   const slotUrl = `/____rsc_slot____/${encodeURIComponent(slotId)}?t=${Date.now()}-${slotSeq}${freshQuery}`;
   return createFromFetch(
-    fetch(slotUrl, {
+    abortAwareFetch(slotUrl, {
       headers: {
         "x-dinou-current-path": currentPath,
       },
@@ -943,7 +1078,7 @@ class ErrorBoundary extends Component {
   }
 
   componentDidCatch(error, errorInfo) {
-    if (isStaticExportUnloading()) return;
+    if (isStaticExportUnloading() || isNavigationAbortError(error)) return;
     console.error("[Dinou] ErrorBoundary caught error:", error, errorInfo);
     if (this.props.onError) {
       this.props.onError(error);
@@ -958,7 +1093,7 @@ class ErrorBoundary extends Component {
 
   render() {
     if (this.state.hasError) {
-      if (isStaticExportUnloading()) {
+      if (isStaticExportUnloading() || isNavigationAbortError(this.state.error)) {
         return null;
       }
       if (this.props.fallback) {
@@ -970,7 +1105,7 @@ class ErrorBoundary extends Component {
           <head>
             <meta charSet="UTF-8" />
             <meta name="viewport" content="width=device-width, initial-scale=1" />
-            <title>"Dinou Dev Error from client.jsx ErrorBoundary"</title>
+            <title>{isDev ? "Dinou Dev Error" : "Application Error"}</title>
           </head>
           <body
             style={{
@@ -1067,6 +1202,7 @@ function Router() {
       ? (() => {
           const err = new Error(window.__DINOU_ERROR_MESSAGE__);
           err.name = window.__DINOU_ERROR_NAME__ || "Error";
+          if (window.__DINOU_ERROR_DIGEST__) err.digest = window.__DINOU_ERROR_DIGEST__;
           if (window.__DINOU_ERROR_STACK__) err.stack = window.__DINOU_ERROR_STACK__;
           return getErrorRSCPayload(getCurrentRoute(), err);
         })()
@@ -1082,12 +1218,23 @@ function Router() {
     const finalPath = resolveUrl(href, window.location.pathname);
 
     if (isExternalUrl(finalPath)) {
+      if (!sanitizeRedirectUrl(finalPath)) {
+        return;
+      }
       window.__DINOU_STATIC_EXPORT_UNLOADING__ = true;
       if (options.replace) {
         window.location.replace(finalPath);
       } else {
         window.location.assign(finalPath);
       }
+      return;
+    }
+    if (
+      typeof finalPath === "string" &&
+      (/[\u0000-\u001F\u007F]/.test(finalPath) ||
+        /^\/[\/\\]/.test(finalPath) ||
+        finalPath.split("?")[0].split("#")[0].includes("\\"))
+    ) {
       return;
     }
 
@@ -1146,7 +1293,7 @@ function Router() {
     }
 
     // Normal RSC Navigation
-    scrollCache.set(
+    setBoundedScrollCache(
       window.location.pathname + window.location.search,
       window.scrollY,
     );
@@ -1452,7 +1599,7 @@ function Router() {
       >
         <DinouPageContext.Provider value={slotContextValue}>
           {navError
-            ? use(pagePromise)
+            ? (pagePromise ? use(pagePromise) : null)
             : layoutPromise
               ? use(layoutPromise)
               : use(pagePromise)}

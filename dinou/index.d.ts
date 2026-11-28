@@ -180,6 +180,30 @@ export interface DinouPlugin {
   onRequestContext?(simReq: any, resBridge: any, context: any): void;
 }
 
+export interface DinouSecurityConfig {
+  /**
+   * Trust incoming `X-Forwarded-Host` header when validating Server Function CSRF `Origin`.
+   * Keep `false` unless Dinou runs behind a trusted reverse proxy (Nginx, ALB, Traefik, Cloudflare)
+   * that overwrites `X-Forwarded-Host`. Can also be enabled via `DINOU_TRUST_PROXY=true`.
+   * @default false
+   */
+  trustProxy?: boolean;
+
+  /**
+   * Additional explicitly allowed origins or hosts (e.g. `["https://app.example.com"]`)
+   * permitted to invoke Server Functions (`POST /____server_function____`).
+   */
+  allowedOrigins?: string[];
+
+  /**
+   * Maximum incoming request body size (in bytes) accepted by `POST /____server_function____`.
+   * Applies only to incoming arguments / `FormData` payloads (never to response streams).
+   * Can also be set via `DINOU_MAX_SERVER_FUNCTION_BODY_BYTES`.
+   * @default 1048576 (1 MB) for JSON, 10485760 (10 MB) for multipart/form-data
+   */
+  maxServerFunctionBodyBytes?: number;
+}
+
 export interface DinouConfig {
   /**
    * Enable or disable the React Compiler (`babel-plugin-react-compiler`) during production builds.
@@ -227,9 +251,14 @@ export interface DinouConfig {
    * Additional file extensions (with or without leading dot, e.g. `["glb", "gltf", "hdr", "wasm"]`)
    * recognized as static media/binary assets when imported in Server Components, Client Components, or CSS `url(...)`.
    * Automatically fingerprinted into `/assets/[name]-[hash].[ext]` across Esbuild, Rollup, Webpack, and all runtimes,
-   * with ambient TypeScript declarations emitted into `.dinou/types/routes.d.ts`.
+   * with ambient TypeScript declarations emitted into `.dinou/types/assets.d.ts` (referenced from `.dinou/types/routes.d.ts`).
    */
   assetExtensions?: string[];
+
+  /**
+   * HTTP security & Server Function hardening options (`trustProxy`, `allowedOrigins`, `maxServerFunctionBodyBytes`).
+   */
+  security?: DinouSecurityConfig;
 
   /**
    * Array of Dinou plugins.
@@ -307,9 +336,13 @@ export interface RouteSegmentConfig<
    * - `>= 1`: Pre-rendered/cached with Incremental Static Regeneration (ISR) expiring after the specified seconds.
    * - `false` (or omitted): Statically pre-rendered and cached forever until on-demand revalidation via `revalidatePath` or `revalidateTag`.
    *
-   * Can be declared as a number, false, or as a sync/async function in `page_functions.ts` or `layout_functions.ts`.
+   * Can be declared as a number, `false`, or as a sync/async function `(params) => number | false` in `page_functions.ts` or `layout_functions.ts`.
+   * Zero-argument functions are evaluated eagerly before static path expansion; parameterized functions receive concrete route `params` per path/request.
    */
-  revalidate?: number | false | (() => number | false | Promise<number | false>);
+  revalidate?:
+    | number
+    | false
+    | ((params: TParams) => number | false | Promise<number | false>);
 
   /**
    * Cache tags associated with this route segment for on-demand invalidation via `revalidateTag(tag)`.
@@ -594,7 +627,7 @@ export type FallbackRouteParams<Path extends string> =
     : [`/@${string}`] extends [Path]
       ? Record<string, string | string[] | undefined>
       : keyof ExtractRouteParams<Path> extends never
-        ? Record<string, never>
+        ? Record<never, never>
         : SimplifyParams<ExtractRouteParams<Path>>;
 
 export type FallbackNavigableParams<Path extends string> =
@@ -603,7 +636,7 @@ export type FallbackNavigableParams<Path extends string> =
     : [`/@${string}`] extends [Path]
       ? Record<string, string | string[] | undefined>
       : keyof ExtractNavigableRouteParams<Path> extends never
-        ? Record<string, never>
+        ? Record<never, never>
         : SimplifyParams<ExtractNavigableRouteParams<Path>>;
 
 /**
@@ -861,13 +894,27 @@ export type LayoutProps<
  * Props for Dinou Error Page components (`error.tsx`), including intermediate and `@slot/error.tsx` boundaries.
  *
  * @example
- * export default function ErrorPage({ error, params }: ErrorProps<"/blog/[id]">) {
- *   return <h1>Error loading {params.id}: {error.message}</h1>;
+ * "use client";
+ * import type { ErrorProps } from "dinou";
+ *
+ * export default function ErrorPage({ error, params, reset }: ErrorProps<"/blog/[id]">) {
+ *   return (
+ *     <div>
+ *       <h1>Error loading {params.id}: {error.message}</h1>
+ *       {error.digest && <p>Digest: {error.digest}</p>}
+ *       {reset && <button onClick={reset}>Retry</button>}
+ *     </div>
+ *   );
  * }
  */
 export interface ErrorProps<T extends DinouErrorPattern = DinouErrorPattern> {
-  error: Error;
+  error: Error & { digest?: string };
   params: ErrorParams<T>;
+  /**
+   * Recovery callback automatically injected into `"use client"` error boundaries.
+   * Evicts the failed route/layout from the client router cache and retries rendering.
+   */
+  reset?: () => void;
 }
 
 /**
