@@ -18,6 +18,7 @@ import {
 import normalizePath from "./normalize-path.js";
 import { useClientRegex, useServerRegex } from "../../constants.js";
 import { hasServerFunctions } from "../../core/transform-server-functions.js";
+import { scanProjectDependenciesForClientComponentsAsync } from "../../core/scan-dependency-components.js";
 import { updateManifestForModule } from "./update-manifest-for-module.js";
 
 function hashFilePath(absPath) {
@@ -255,6 +256,28 @@ export default async function getEsbuildEntries({
       }
     }
   } // end for files
+
+  // Discover third-party "use client" modules in project dependencies (node_modules)
+  const dependencyClientFiles = new Set();
+  await scanProjectDependenciesForClientComponentsAsync(
+    projectRoot,
+    dependencyClientFiles,
+    useClientRegex
+  );
+  for (const depFile of dependencyClientFiles) {
+    const normalizedDepPath = normalizePath(depFile);
+    const lowerKey = normalizedDepPath.toLowerCase();
+    if (clientEntryMap.has(lowerKey)) continue;
+    try {
+      const depCode = readFileSync(depFile, "utf8");
+      const depName = path.basename(depFile, path.extname(depFile));
+      updateManifestForModule(depFile, depCode, true, manifest);
+      clientEntryMap.set(lowerKey, {
+        absPath: normalizedDepPath,
+        name: depName,
+      });
+    } catch (err) {}
+  }
 
   const assets = await glob([activeAssetGlobPattern], {
     cwd: srcDir,

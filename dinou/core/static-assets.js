@@ -325,6 +325,59 @@ export function getStaticCacheControl(relPosixPath) {
 }
 
 /**
+ * Computes a deterministic RFC 9110 weak entity tag (`W/"<sizeHex>-<mtimeHex>"`)
+ * from file `stat` metadata so static assets support conditional `If-None-Match`
+ * -> `304 Not Modified` revalidation with zero file-content hashing overhead.
+ */
+export function computeStaticEtag(stat) {
+  if (!stat || typeof stat.size !== "number" || !Number.isFinite(stat.size)) {
+    return null;
+  }
+  const mtimeMs =
+    typeof stat.mtimeMs === "number" && Number.isFinite(stat.mtimeMs)
+      ? Math.floor(stat.mtimeMs)
+      : stat.mtime instanceof Date
+        ? Math.floor(stat.mtime.getTime())
+        : 0;
+  return `W/"${stat.size.toString(16)}-${mtimeMs.toString(16)}"`;
+}
+
+/**
+ * Evaluates an incoming HTTP `If-None-Match` header against a current `etag`
+ * using RFC 9110 Section 13.1.2 weak comparison (`*`, single tag, or comma-separated
+ * tag list). Fast-paths exact single-tag matches with zero intermediate array allocations.
+ */
+export function isIfNoneMatchFresh(ifNoneMatchHeader, etag) {
+  if (
+    !ifNoneMatchHeader ||
+    typeof ifNoneMatchHeader !== "string" ||
+    !etag ||
+    typeof etag !== "string"
+  ) {
+    return false;
+  }
+  const trimmed = ifNoneMatchHeader.trim();
+  if (!trimmed) return false;
+  if (trimmed === "*" || trimmed === etag) return true;
+
+  const target = etag.startsWith("W/") ? etag.slice(2) : etag;
+  if (!trimmed.includes(",")) {
+    const candidate = trimmed.startsWith("W/") ? trimmed.slice(2) : trimmed;
+    return candidate === target;
+  }
+
+  const parts = trimmed.split(",");
+  for (let i = 0; i < parts.length; i++) {
+    const part = parts[i].trim();
+    if (!part) continue;
+    if (part === "*" || part === etag) return true;
+    const candidate = part.startsWith("W/") ? part.slice(2) : part;
+    if (candidate === target) return true;
+  }
+  return false;
+}
+
+/**
  * Determines whether an incoming Edge/Cloudflare Worker request URL `pathname`
  * should be served from the static `env.ASSETS` binding before invoking Dinou's
  * RSC/SSR `handleRequest` pipeline.

@@ -35,21 +35,41 @@ if (kvUrl) {
 }
 
 const KV_CHUNK_SIZE = 16384;
+// Keep each Deno KV atomic() commit safely below Deno KV's 800 KiB / 1000 ops limit
+// even for multi-byte UTF-8 pages (12 * 16384 UTF-16 code units <= ~590 KiB worst-case UTF-8).
+const KV_ATOMIC_CHUNK_BATCH = 12;
 
 async function setKvCache(kvInstance, key, content, metadata = null) {
   if (typeof content === "string" && content.length > KV_CHUNK_SIZE) {
     const totalChunks = Math.ceil(content.length / KV_CHUNK_SIZE);
-    const atomic = kvInstance.atomic();
-    atomic.set(["dinou_cache", key], {
-      chunked: true,
-      totalChunks,
-      metadata,
-    });
-    for (let i = 0; i < totalChunks; i++) {
-      const chunk = content.slice(i * KV_CHUNK_SIZE, (i + 1) * KV_CHUNK_SIZE);
-      atomic.set(["dinou_cache_chunk", key, i], chunk);
+    if (totalChunks <= KV_ATOMIC_CHUNK_BATCH) {
+      const atomic = kvInstance.atomic();
+      atomic.set(["dinou_cache", key], {
+        chunked: true,
+        totalChunks,
+        metadata,
+      });
+      for (let i = 0; i < totalChunks; i++) {
+        const chunk = content.slice(i * KV_CHUNK_SIZE, (i + 1) * KV_CHUNK_SIZE);
+        atomic.set(["dinou_cache_chunk", key, i], chunk);
+      }
+      await atomic.commit();
+    } else {
+      for (let start = 0; start < totalChunks; start += KV_ATOMIC_CHUNK_BATCH) {
+        const batch = kvInstance.atomic();
+        const end = Math.min(start + KV_ATOMIC_CHUNK_BATCH, totalChunks);
+        for (let i = start; i < end; i++) {
+          const chunk = content.slice(i * KV_CHUNK_SIZE, (i + 1) * KV_CHUNK_SIZE);
+          batch.set(["dinou_cache_chunk", key, i], chunk);
+        }
+        await batch.commit();
+      }
+      await kvInstance.set(["dinou_cache", key], {
+        chunked: true,
+        totalChunks,
+        metadata,
+      });
     }
-    await atomic.commit();
   } else {
     await kvInstance.set(["dinou_cache", key], {
       chunked: false,

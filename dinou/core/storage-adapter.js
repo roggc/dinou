@@ -2005,30 +2005,73 @@ class DenoKVStorage extends StorageAdapter {
       const isChunked = typeof content === "string" && content.length > KV_CHUNK_SIZE;
       const totalChunks = isChunked ? Math.ceil(content.length / KV_CHUNK_SIZE) : 0;
 
+      const KV_ATOMIC_CHUNK_BATCH = 12;
+      const KV_ATOMIC_DELETE_BATCH = 500;
+
       if (typeof kv.atomic === "function") {
-        const atomic = kv.atomic();
-        if (isChunked) {
-          atomic.set(["dinou_cache", targetKey], {
+        if (isChunked && totalChunks > KV_ATOMIC_CHUNK_BATCH) {
+          // Stage chunks in bounded atomic batches to stay safely under Deno KV's 800 KiB limit
+          for (let start = 0; start < totalChunks; start += KV_ATOMIC_CHUNK_BATCH) {
+            const batch = kv.atomic();
+            const end = Math.min(start + KV_ATOMIC_CHUNK_BATCH, totalChunks);
+            for (let i = start; i < end; i++) {
+              const chunk = content.slice(i * KV_CHUNK_SIZE, (i + 1) * KV_CHUNK_SIZE);
+              batch.set(["dinou_cache_chunk", targetKey, i], chunk);
+            }
+            await this._run("atomicSetChunkBatch", () => batch.commit());
+          }
+          const metaAtomic = kv.atomic();
+          metaAtomic.set(["dinou_cache", targetKey], {
             chunked: true,
             totalChunks,
             metadata,
           });
-          for (let i = 0; i < totalChunks; i++) {
-            const chunk = content.slice(i * KV_CHUNK_SIZE, (i + 1) * KV_CHUNK_SIZE);
-            atomic.set(["dinou_cache_chunk", targetKey, i], chunk);
+          metaAtomic.delete(this._tombstoneKey(targetKey));
+          await this._run("atomicSetMeta", () => metaAtomic.commit());
+          if (prevChunks > totalChunks) {
+            for (let start = totalChunks; start < prevChunks; start += KV_ATOMIC_DELETE_BATCH) {
+              const delBatch = kv.atomic();
+              const end = Math.min(start + KV_ATOMIC_DELETE_BATCH, prevChunks);
+              for (let i = start; i < end; i++) {
+                delBatch.delete(["dinou_cache_chunk", targetKey, i]);
+              }
+              await this._run("atomicDeleteOldChunks", () => delBatch.commit());
+            }
           }
         } else {
-          atomic.set(["dinou_cache", targetKey], {
-            chunked: false,
-            content,
-            metadata,
-          });
+          const atomic = kv.atomic();
+          if (isChunked) {
+            atomic.set(["dinou_cache", targetKey], {
+              chunked: true,
+              totalChunks,
+              metadata,
+            });
+            for (let i = 0; i < totalChunks; i++) {
+              const chunk = content.slice(i * KV_CHUNK_SIZE, (i + 1) * KV_CHUNK_SIZE);
+              atomic.set(["dinou_cache_chunk", targetKey, i], chunk);
+            }
+          } else {
+            atomic.set(["dinou_cache", targetKey], {
+              chunked: false,
+              content,
+              metadata,
+            });
+          }
+          const inlineDeleteEnd = Math.min(prevChunks, totalChunks + KV_ATOMIC_DELETE_BATCH);
+          for (let i = totalChunks; i < inlineDeleteEnd; i++) {
+            atomic.delete(["dinou_cache_chunk", targetKey, i]);
+          }
+          atomic.delete(this._tombstoneKey(targetKey));
+          await this._run("atomicSet", () => atomic.commit());
+          for (let start = inlineDeleteEnd; start < prevChunks; start += KV_ATOMIC_DELETE_BATCH) {
+            const delBatch = kv.atomic();
+            const end = Math.min(start + KV_ATOMIC_DELETE_BATCH, prevChunks);
+            for (let i = start; i < end; i++) {
+              delBatch.delete(["dinou_cache_chunk", targetKey, i]);
+            }
+            await this._run("atomicDeleteOldChunks", () => delBatch.commit());
+          }
         }
-        for (let i = totalChunks; i < prevChunks; i++) {
-          atomic.delete(["dinou_cache_chunk", targetKey, i]);
-        }
-        atomic.delete(this._tombstoneKey(targetKey));
-        await this._run("atomicSet", () => atomic.commit());
       } else {
         if (isChunked) {
           for (let i = 0; i < totalChunks; i++) {

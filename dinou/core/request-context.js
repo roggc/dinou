@@ -2,7 +2,9 @@
 import { createUnifiedEnv } from "./runtime-env.js";
 
 const DINOU_CONTEXT_KEY = Symbol.for("dinou.request.context.storage");
+const DINOU_CURRENT_CONTEXT_KEY = Symbol.for("dinou.request.context.current");
 let requestStorage;
+let hasRealAsyncLocalStorage = false;
 
 if (typeof window === "undefined") {
   let AsyncLocalStorageClass =
@@ -34,6 +36,7 @@ if (typeof window === "undefined") {
       globalThis[DINOU_CONTEXT_KEY] = new AsyncLocalStorageClass();
     }
     requestStorage = globalThis[DINOU_CONTEXT_KEY];
+    hasRealAsyncLocalStorage = true;
   } else {
     requestStorage = {
       run: (store, callback) => callback(),
@@ -48,14 +51,16 @@ if (typeof window === "undefined") {
 }
 
 function setCurrentContext(ctx) {
+  if (hasRealAsyncLocalStorage) return;
   if (typeof globalThis !== "undefined") {
-    globalThis[Symbol.for("dinou.request.context.current")] = ctx;
+    globalThis[DINOU_CURRENT_CONTEXT_KEY] = ctx;
   }
 }
 
 function getCurrentContext() {
+  if (hasRealAsyncLocalStorage) return undefined;
   if (typeof globalThis !== "undefined") {
-    return globalThis[Symbol.for("dinou.request.context.current")];
+    return globalThis[DINOU_CURRENT_CONTEXT_KEY];
   }
   return undefined;
 }
@@ -110,7 +115,9 @@ function getContext() {
       ctx: null,
     };
   }
-  const store = requestStorage?.getStore() || getCurrentContext();
+  const store = hasRealAsyncLocalStorage
+    ? requestStorage.getStore()
+    : requestStorage?.getStore() || getCurrentContext();
   if (store) {
     if (!store.env) {
       store.env = createUnifiedEnv(store.platformContext?.env);

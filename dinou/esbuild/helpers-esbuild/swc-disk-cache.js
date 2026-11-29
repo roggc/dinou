@@ -36,9 +36,17 @@ export function getMirrorPath(srcPath, projectRoot = process.cwd()) {
   if (!srcPath) return "";
   const norm = normPath(srcPath);
   const rootNorm = normPath(projectRoot);
-  if (!norm.startsWith(rootNorm)) return srcPath;
+  if (!norm.startsWith(rootNorm + "/")) return srcPath;
   const rel = norm.slice(rootNorm.length + 1);
-  const targetRel = rel.replace(/\.[jt]sx?$/, ".js");
+  if (
+    rel.startsWith("node_modules/") ||
+    rel.includes("/node_modules/") ||
+    rel.startsWith(".dinou/") ||
+    !/\.[jt]sx?$/i.test(rel)
+  ) {
+    return srcPath;
+  }
+  const targetRel = rel.replace(/\.[jt]sx?$/i, ".js");
   return path.resolve(projectRoot, ".dinou/swc", targetRel);
 }
 
@@ -63,6 +71,10 @@ export async function transformToDisk(srcPath, projectRoot = process.cwd()) {
 
   const raw = await fs.readFile(normSrc, "utf8");
   const targetPath = getMirrorPath(normSrc, projectRoot);
+  const swcPrefix = `${normPath(projectRoot)}/.dinou/swc/`;
+  if (!normPath(targetPath).startsWith(swcPrefix)) {
+    return null;
+  }
   // Skip server functions - handled by serverFunctionsPlugin proxy
   if (isServerFunctionsModule(raw, normSrc)) {
     try {
