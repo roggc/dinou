@@ -69,15 +69,26 @@ if (fs.existsSync(dist3Dir)) {
   console.warn("⚠️ [Dinou Export] Warning: .dinou/dist3 not found. Did you run a production build first?");
 }
 
-// 3. Copy pre-rendered SSG HTML pages + segmented RSC payloads (index.html, page.rsc, layout.rsc) from .dinou/dist2
+// 3. Copy pre-rendered SSG HTML pages + segmented RSC payloads (index.html, 404.html, page.rsc, layout.rsc) from .dinou/dist2
 let pageCount = 0;
 if (fs.existsSync(dist2Dir)) {
   pageCount = copyRecursive(
     dist2Dir,
     outDir,
-    shouldExportDist2File,
+    (relPosix) => {
+      if (!shouldExportDist2File(relPosix)) return false;
+      // Never overwrite a user-provided public/404.html already copied from .dinou/dist3
+      if (
+        relPosix.toLowerCase() === "404.html" &&
+        fs.existsSync(path.join(outDir, "404.html"))
+      ) {
+        return false;
+      }
+      return true;
+    },
     (srcPath, relPosix) => {
-      if (relPosix.toLowerCase().endsWith("index.html")) {
+      const lower = relPosix.toLowerCase();
+      if (lower.endsWith("index.html") || lower === "404.html") {
         return injectStaticExportFlag(fs.readFileSync(srcPath, "utf8"));
       }
       return null;

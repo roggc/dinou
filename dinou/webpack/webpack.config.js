@@ -3,6 +3,7 @@ import {
   loadEnvFiles,
   getWebpackPublicEnvDefines,
 } from "../core/env.js";
+import { isSensitiveEnvFileName } from "../core/runtime-env.js";
 import { isUnvendorizedRequested } from "../core/ensure-vendor-mode.js";
 import path from "node:path";
 import fs from "node:fs";
@@ -517,6 +518,14 @@ export default async () => {
             from: "public",
             to: ".",
             noErrorOnMissing: true,
+            filter: (resourcePath) => {
+              const base = path.basename(resourcePath);
+              const baseLower = base.toLowerCase();
+              if (baseLower === ".ds_store" || baseLower === "thumbs.db") {
+                return false;
+              }
+              return !isSensitiveEnvFileName(base);
+            },
             globOptions: {
               dot: true,
               ignore: [
@@ -524,6 +533,9 @@ export default async () => {
                 "**/Thumbs.db",
                 "**/.env",
                 "**/.env.*",
+                "**/.env~",
+                "**/*.env",
+                "**/*.env~",
               ],
             },
           },

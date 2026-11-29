@@ -435,6 +435,31 @@ async function generateStatic() {
     }
   }
 
+  // 6. Pre-render root src/not_found.{tsx,jsx,ts,js} into .dinou/dist2/404.html for static hosts
+  try {
+    const srcDir = path.resolve(process.cwd(), "src");
+    const hasRootNotFound = ["tsx", "jsx", "ts", "js"].some((ext) =>
+      existsSync(path.join(srcDir, `not_found.${ext}`))
+    );
+    if (hasRootNotFound) {
+      updateBuildProgress("[SSG] Rendering 404.html...");
+      const req404 = new Request("http://localhost/__dinou_static_404__");
+      const res404 = await rscModule.handleRequest(req404, {
+        runtime: "node-bundle",
+        renderHtmlStream: ssrModule.renderHtml,
+        isSSG: true,
+      });
+      const html404 = await res404.text();
+      if (html404 && html404.trim().length > 0 && /<html|<body|<!doctype/i.test(html404)) {
+        await storage.set("404.html", html404);
+      }
+    }
+  } catch (nfErr) {
+    if (process.env.DINOU_DEBUG) {
+      console.warn("⚠️ [SSG] Could not pre-render 404.html:", nfErr?.message || nfErr);
+    }
+  }
+
   clearBuildProgress();
   console.log(
     `✓ [SSG] Pre-rendered ${renderedCount} page(s) and ${layouts.length} layout(s) to .dinou/dist2`

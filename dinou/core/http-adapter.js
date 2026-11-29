@@ -90,10 +90,55 @@ async function sendWebResponseToNode(webResponse, res) {
     }
   }
 
+  const existingContentEncoding =
+    typeof res.getHeader === "function" ? res.getHeader("content-encoding") : undefined;
+  const hasMiddlewareCompression =
+    Boolean(existingContentEncoding) &&
+    String(existingContentEncoding).trim().toLowerCase() !== "identity";
+
   for (const [key, value] of webResponse.headers.entries()) {
-    if (key.toLowerCase() === "set-cookie") {
+    const lowerKey = key.toLowerCase();
+    if (lowerKey === "set-cookie") {
       if (typeof webResponse.headers.getSetCookie !== "function") {
         appendSetCookies([value]);
+      }
+    } else if (lowerKey === "content-encoding") {
+      // Never clobber an active compression middleware's Content-Encoding (gzip/br) with "identity"
+      if (hasMiddlewareCompression && String(value).trim().toLowerCase() === "identity") {
+        continue;
+      }
+      res.setHeader(key, value);
+    } else if (lowerKey === "content-length") {
+      // Never emit an uncompressed Content-Length when compression middleware is transforming the body
+      if (hasMiddlewareCompression) {
+        continue;
+      }
+      res.setHeader(key, value);
+    } else if (lowerKey === "vary") {
+      const existingVary =
+        typeof res.getHeader === "function" ? res.getHeader("vary") : undefined;
+      if (existingVary) {
+        const merged = [];
+        const seen = new Set();
+        const addTokens = (raw) => {
+          const list = Array.isArray(raw) ? raw : [String(raw)];
+          for (const item of list) {
+            for (const tok of String(item).split(",")) {
+              const t = tok.trim();
+              if (!t) continue;
+              const tl = t.toLowerCase();
+              if (!seen.has(tl)) {
+                seen.add(tl);
+                merged.push(t);
+              }
+            }
+          }
+        };
+        addTokens(existingVary);
+        addTokens(value);
+        res.setHeader("Vary", merged.join(", "));
+      } else {
+        res.setHeader(key, value);
       }
     } else {
       res.setHeader(key, value);
@@ -114,14 +159,28 @@ async function sendWebResponseToNode(webResponse, res) {
   }
 
   if (typeof webResponse.body.getReader === "function") {
-    const nodeStream = Readable.fromWeb(webResponse.body);
+    if (res.destroyed || res.writableEnded) {
+      if (typeof webResponse.body.cancel === "function") {
+        try {
+          const cancelResult = webResponse.body.cancel();
+          if (cancelResult && typeof cancelResult.catch === "function") {
+            cancelResult.catch(() => {});
+          }
+        } catch (_) {}
+      }
+      return;
+    }
+    const reader = webResponse.body.getReader();
     let clientClosed = false;
     const onResClose = () => {
       if (!res.writableEnded) {
         clientClosed = true;
-        if (!nodeStream.destroyed) {
-          nodeStream.destroy();
-        }
+        try {
+          const cancelRes = reader.cancel();
+          if (cancelRes && typeof cancelRes.catch === "function") {
+            cancelRes.catch(() => {});
+          }
+        } catch (_) {}
       }
     };
     const cleanup = () => {
@@ -134,29 +193,75 @@ async function sendWebResponseToNode(webResponse, res) {
     if (typeof res.once === "function") {
       res.once("close", onResClose);
     }
-    nodeStream.once("end", cleanup);
-    nodeStream.once("close", cleanup);
-    nodeStream.on("error", (err) => {
-      cleanup();
-      const isBenignAbort =
-        clientClosed ||
-        res.destroyed ||
-        res.writableEnded ||
-        err?.code === "ERR_STREAM_PREMATURE_CLOSE" ||
-        err?.code === "ECONNRESET" ||
-        err?.name === "AbortError";
-      if (isBenignAbort) {
-        return;
+    void (async () => {
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done || clientClosed || res.destroyed || res.writableEnded) {
+            break;
+          }
+          if (value && value.byteLength > 0) {
+            const chunk = Buffer.isBuffer(value)
+              ? value
+              : Buffer.from(value.buffer, value.byteOffset, value.byteLength);
+            const canContinue = res.write(chunk);
+            if (typeof res.flush === "function") {
+              try {
+                res.flush();
+              } catch (_) {}
+            }
+            if (!canContinue && !clientClosed && !res.destroyed && !res.writableEnded) {
+              await new Promise((resolve) => {
+                const onReady = () => {
+                  if (typeof res.off === "function") {
+                    res.off("drain", onReady);
+                    res.off("close", onReady);
+                    res.off("error", onReady);
+                  } else if (typeof res.removeListener === "function") {
+                    res.removeListener("drain", onReady);
+                    res.removeListener("close", onReady);
+                    res.removeListener("error", onReady);
+                  }
+                  resolve();
+                };
+                if (typeof res.once === "function") {
+                  res.once("drain", onReady);
+                  res.once("close", onReady);
+                  res.once("error", onReady);
+                } else {
+                  resolve();
+                }
+              });
+            }
+          }
+        }
+        if (!clientClosed && !res.destroyed && !res.writableEnded) {
+          res.end();
+        }
+      } catch (err) {
+        const isBenignAbort =
+          clientClosed ||
+          res.destroyed ||
+          res.writableEnded ||
+          err?.code === "ERR_STREAM_PREMATURE_CLOSE" ||
+          err?.code === "ECONNRESET" ||
+          err?.name === "AbortError";
+        if (!isBenignAbort) {
+          console.error("[http-adapter] Error in response stream:", err);
+          if (!res.headersSent) {
+            res.statusCode = 500;
+            res.end("Internal Server Error");
+          } else {
+            res.destroy(err);
+          }
+        }
+      } finally {
+        cleanup();
+        try {
+          reader.releaseLock();
+        } catch (_) {}
       }
-      console.error("[http-adapter] Error in response stream:", err);
-      if (!res.headersSent) {
-        res.statusCode = 500;
-        res.end("Internal Server Error");
-      } else {
-        res.destroy(err);
-      }
-    });
-    nodeStream.pipe(res);
+    })();
   } else {
     const arrayBuffer = await webResponse.arrayBuffer();
     res.end(Buffer.from(arrayBuffer));

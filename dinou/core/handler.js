@@ -1158,11 +1158,16 @@ async function readMetaFromStorage(storage, metaKey, fallbackKey = null, platfor
       }
     } catch (e) {}
   }
-  const isDeleted =
-    storage &&
-    (typeof storage.isKeyDeleted === "function"
-      ? await storage.isKeyDeleted(metaKey)
-      : typeof storage.isDeleted === "function" && storage.isDeleted(metaKey));
+  let isDeleted = false;
+  if (storage) {
+    try {
+      isDeleted = Boolean(
+        typeof storage.isKeyDeleted === "function"
+          ? await storage.isKeyDeleted(metaKey)
+          : typeof storage.isDeleted === "function" && storage.isDeleted(metaKey)
+      );
+    } catch (e) {}
+  }
   if (
     platformContext &&
     platformContext.env &&
@@ -1181,7 +1186,9 @@ async function readMetaFromStorage(storage, metaKey, fallbackKey = null, platfor
         if (text && text.trim().startsWith("{")) {
           const parsed = JSON.parse(text);
           if (storage) {
-            await storage.set(metaKey, text);
+            try {
+              await storage.set(metaKey, text);
+            } catch (e) {}
           }
           return parsed;
         }
@@ -1213,11 +1220,16 @@ async function readRscFromStorage(storage, rscKey, platformContext = null, reque
       }
     } catch (e) {}
   }
-  const isDeleted =
-    storage &&
-    (typeof storage.isKeyDeleted === "function"
-      ? await storage.isKeyDeleted(rscKey)
-      : typeof storage.isDeleted === "function" && storage.isDeleted(rscKey));
+  let isDeleted = false;
+  if (storage) {
+    try {
+      isDeleted = Boolean(
+        typeof storage.isKeyDeleted === "function"
+          ? await storage.isKeyDeleted(rscKey)
+          : typeof storage.isDeleted === "function" && storage.isDeleted(rscKey)
+      );
+    } catch (e) {}
+  }
   if (
     platformContext &&
     platformContext.env &&
@@ -1235,7 +1247,9 @@ async function readRscFromStorage(storage, rscKey, platformContext = null, reque
         const text = await assetRes.text();
         if (text && !text.trimStart().startsWith("<")) {
           if (storage) {
-            await storage.set(rscKey, text);
+            try {
+              await storage.set(rscKey, text);
+            } catch (e) {}
           }
           return text;
         }
@@ -1635,6 +1649,11 @@ function createRequestContext(simReq, resBridge, platformContext = {}, dynamicSt
   const headersProxy = createBailoutProxy(simReq.headers, "Headers", markDynamic);
   const queryProxy = createBailoutProxy(simReq.query, "Query", markDynamic);
   const unifiedEnv = createUnifiedEnv(platformContext.env);
+  const parentReqStore = requestStorage?.getStore?.();
+  if (parentReqStore && !parentReqStore._dinouTimedOutStorages) {
+    parentReqStore._dinouTimedOutStorages = new Set();
+  }
+  const timedOutStorages = parentReqStore?._dinouTimedOutStorages || new Set();
 
   const context = {
     req: {
@@ -1661,6 +1680,7 @@ function createRequestContext(simReq, resBridge, platformContext = {}, dynamicSt
     _markDynamic: markDynamic,
     _dynamicState: dynamicState,
     _hasRedirected: false,
+    _dinouTimedOutStorages: timedOutStorages,
   };
 
   if (
@@ -3543,10 +3563,14 @@ async function handleRequestInner(request, platformContext = {}) {
           }
         } catch (e) {}
 
-        const isRscDeleted =
-          typeof storage.isKeyDeleted === "function"
-            ? await storage.isKeyDeleted(rscKey)
-            : typeof storage.isDeleted === "function" && storage.isDeleted(rscKey);
+        let isRscDeleted = false;
+        try {
+          isRscDeleted = Boolean(
+            typeof storage.isKeyDeleted === "function"
+              ? await storage.isKeyDeleted(rscKey)
+              : typeof storage.isDeleted === "function" && storage.isDeleted(rscKey)
+          );
+        } catch (e) {}
 
         if (
           platformContext &&
@@ -3569,7 +3593,9 @@ async function handleRequestInner(request, platformContext = {}) {
                 !contentType.includes("text/html") &&
                 !rscContent.trimStart().startsWith("<")
               ) {
-                await storage.set(rscKey, rscContent);
+                try {
+                  await storage.set(rscKey, rscContent);
+                } catch (e) {}
                 bridge.setHeader("Content-Type", "text/x-component");
                 bridge.setHeader("X-Dinou-Cache-Mode", "static");
                 if (!bridge.headers.has("Cache-Control")) {
@@ -4353,6 +4379,11 @@ async function handleRequestInner(request, platformContext = {}) {
         };
         const errJsx = await getErrorJSX(reqPath, queryObj, serializedError, isDevelopment, { segment });
         bridge.status(500);
+        bridge.setHeader("Content-Type", "text/x-component");
+        bridge.setHeader("x-dinou-has-error", "true");
+        if (!bridge.headers.has("Cache-Control")) {
+          bridge.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
+        }
         const manifest = getClientManifest();
         pipeRSC(errJsx, bridge, manifest, platformContext);
       }
@@ -4544,14 +4575,20 @@ async function handleRequestInner(request, platformContext = {}) {
 
     // 1. Check storageAdapter (production only)
     let cachedItem = null;
+    let storageReadErrored = false;
     if (!isDevelopment) {
-      cachedItem = await storage.get(htmlKey);
-      if (!cachedItem && !storage.baseDir) {
-        cachedItem = await storage.get(cleanPath);
-      }
-      if (!cachedItem && isPprConfig) {
-        const shellHtmlKey = cleanPath ? `${cleanPath}/shell.html` : "shell.html";
-        cachedItem = await storage.get(shellHtmlKey);
+      try {
+        cachedItem = await storage.get(htmlKey);
+        if (!cachedItem && !storage.baseDir) {
+          cachedItem = await storage.get(cleanPath);
+        }
+        if (!cachedItem && isPprConfig) {
+          const shellHtmlKey = cleanPath ? `${cleanPath}/shell.html` : "shell.html";
+          cachedItem = await storage.get(shellHtmlKey);
+        }
+      } catch (storageReadErr) {
+        cachedItem = null;
+        storageReadErrored = true;
       }
     }
 
@@ -4581,10 +4618,17 @@ async function handleRequestInner(request, platformContext = {}) {
     }
 
     // 2. If not in storageAdapter, check env.ASSETS or local .dinou/dist2 for pre-rendered build static page
-    const checkDeleted = async (k) =>
-      typeof storage.isKeyDeleted === "function"
-        ? await storage.isKeyDeleted(k)
-        : typeof storage.isDeleted === "function" && storage.isDeleted(k);
+    const checkDeleted = async (k) => {
+      try {
+        return Boolean(
+          typeof storage.isKeyDeleted === "function"
+            ? await storage.isKeyDeleted(k)
+            : typeof storage.isDeleted === "function" && storage.isDeleted(k)
+        );
+      } catch (e) {
+        return false;
+      }
+    };
     const isRouteDeletedInStorage =
       hasMetadataDynamicTombstone ||
       (await checkDeleted(htmlKey)) ||
@@ -4614,12 +4658,17 @@ async function handleRequestInner(request, platformContext = {}) {
               let isAssetTagInvalidated = false;
               for (const t of assetCombinedTags) {
                 if (!t) continue;
-                const invAt =
-                  typeof storage.getTagInvalidatedAtAsync === "function"
-                    ? await storage.getTagInvalidatedAtAsync(t)
-                    : typeof storage.getTagInvalidatedAt === "function"
-                    ? storage.getTagInvalidatedAt(t)
-                    : 0;
+                let invAt = 0;
+                try {
+                  invAt =
+                    typeof storage.getTagInvalidatedAtAsync === "function"
+                      ? await storage.getTagInvalidatedAtAsync(t)
+                      : typeof storage.getTagInvalidatedAt === "function"
+                      ? storage.getTagInvalidatedAt(t)
+                      : 0;
+                } catch (e) {
+                  invAt = 0;
+                }
                 if (invAt > 0 && invAt >= Number(metadata.generatedAt || 0)) {
                   isAssetTagInvalidated = true;
                   break;
@@ -4637,8 +4686,10 @@ async function handleRequestInner(request, platformContext = {}) {
                     content: html,
                     metadata,
                   };
-                  await storage.set(htmlKey, html, cachedItem.metadata);
-                  await storage.set(metaKey, JSON.stringify(cachedItem.metadata));
+                  try {
+                    await storage.set(htmlKey, html, cachedItem.metadata);
+                    await storage.set(metaKey, JSON.stringify(cachedItem.metadata));
+                  } catch (e) {}
                   const layoutMetaKey = cleanPath ? `${cleanPath}/layout.metadata.json` : "layout.metadata.json";
                   try {
                     const layoutMetaRes = await fetchCloudflareDist2Asset(
@@ -4698,6 +4749,7 @@ async function handleRequestInner(request, platformContext = {}) {
       !isHeadRequest &&
       Boolean(pagePath) &&
       !cachedItem &&
+      !storageReadErrored &&
       !dynamicState.value &&
       !isDynamicConfig &&
       isPprConfig &&
@@ -5014,6 +5066,8 @@ async function handleRequestInner(request, platformContext = {}) {
                   },
                 });
               let bootstrapScriptContent = `window.__DINOU_LAYOUTS__ = ${getDiscoveredLayoutsJson()};\n`;
+              bootstrapScriptContent +=
+                `(function(){if(window.__DINOU_UNLOAD_GUARD__)return;window.__DINOU_UNLOAD_GUARD__=1;var u=function(){window.__DINOU_STATIC_EXPORT_UNLOADING__=true;};window.addEventListener("beforeunload",u);window.addEventListener("pagehide",u);window.addEventListener("pageshow",function(e){if(e&&e.persisted)window.__DINOU_STATIC_EXPORT_UNLOADING__=false;});window.addEventListener("click",function(e){if(e.defaultPrevented||window.__DINOU_ROUTER_NAVIGATE__||e.button!==0||e.metaKey||e.ctrlKey||e.shiftKey||e.altKey)return;var a=e.target&&e.target.closest&&e.target.closest("a");if(!a||(a.target&&a.target!=="_self")||a.hasAttribute("download"))return;var h=a.getAttribute("href");if(!h||/^(?:mailto:|tel:|javascript:|#)/i.test(h.trim()))return;try{var t=new URL(h,location.href);if(t.origin===location.origin&&t.pathname.replace(/\\/$/,"")===location.pathname.replace(/\\/$/,"")&&t.search===location.search&&t.hash)return;}catch(_){}u();});})();\n`;
               if (isPprRoute) {
                 bootstrapScriptContent += "window.__DINOU_USE_STATIC__ = false;\nwindow.__DINOU_PPR__ = true;\n";
               } else {
@@ -6375,6 +6429,8 @@ async function handleRequestInner(request, platformContext = {}) {
           }
 
           let bootstrapScriptContent = `window.__DINOU_LAYOUTS__ = ${getDiscoveredLayoutsJson()};\n`;
+          bootstrapScriptContent +=
+            `(function(){if(window.__DINOU_UNLOAD_GUARD__)return;window.__DINOU_UNLOAD_GUARD__=1;var u=function(){window.__DINOU_STATIC_EXPORT_UNLOADING__=true;};window.addEventListener("beforeunload",u);window.addEventListener("pagehide",u);window.addEventListener("pageshow",function(e){if(e&&e.persisted)window.__DINOU_STATIC_EXPORT_UNLOADING__=false;});window.addEventListener("click",function(e){if(e.defaultPrevented||window.__DINOU_ROUTER_NAVIGATE__||e.button!==0||e.metaKey||e.ctrlKey||e.shiftKey||e.altKey)return;var a=e.target&&e.target.closest&&e.target.closest("a");if(!a||(a.target&&a.target!=="_self")||a.hasAttribute("download"))return;var h=a.getAttribute("href");if(!h||/^(?:mailto:|tel:|javascript:|#)/i.test(h.trim()))return;try{var t=new URL(h,location.href);if(t.origin===location.origin&&t.pathname.replace(/\\/$/,"")===location.pathname.replace(/\\/$/,"")&&t.search===location.search&&t.hash)return;}catch(_){}u();});})();\n`;
           if (shouldCacheISG && !isPprConfig) {
             bootstrapScriptContent += "window.__DINOU_USE_STATIC__ = true;\n";
             bootstrapScriptContent += `window.__DINOU_BUILD_ID__ = "${nowGen}";\n`;

@@ -901,22 +901,62 @@ export async function fetch(req) {
   });
 }
 
-if (typeof import.meta !== "undefined" && import.meta.main) {
-  console.log(\`🚀 Dinou (Bun AOT Dual-Bundle) server running on http://\${process.env.HOST || "localhost"}:\${PORT}\`);
-}
-
-export default {
-  port: PORT, ...(process.env.HOST ? { hostname: process.env.HOST } : {}),
+const isMain = Boolean(typeof import.meta !== "undefined" && import.meta.main);
+const HOST = process.env.HOST || undefined;
+const serveConfig = {
+  port: PORT,
+  ...(HOST ? { hostname: HOST } : {}),
   fetch,
   idleTimeout: IDLE_TIMEOUT,
 };
 
-if (typeof process !== "undefined") {
-  process.on("SIGTERM", () => process.exit(0));
-  process.on("SIGINT", () => process.exit(0));
+let bunServer = null;
+if (isMain && typeof Bun !== "undefined" && typeof Bun.serve === "function") {
+  bunServer = Bun.serve(serveConfig);
+  console.log(\`🚀 Dinou (Bun AOT Dual-Bundle) server running on http://\${HOST || "localhost"}:\${PORT}\`);
+}
+
+export default isMain ? {} : serveConfig;
+
+if (typeof process !== "undefined" && isMain) {
+  const rawTimeout = process.env.DINOU_SHUTDOWN_TIMEOUT_MS;
+  const parsedTimeout = rawTimeout !== undefined && rawTimeout !== "" ? Number(rawTimeout) : 10000;
+  const shutdownTimeoutMs =
+    Number.isFinite(parsedTimeout) && parsedTimeout >= 0 ? Math.floor(parsedTimeout) : 10000;
+  let shuttingDown = false;
+  const gracefulShutdown = async (signal) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    let forceTimer = null;
+    if (shutdownTimeoutMs > 0) {
+      forceTimer = setTimeout(() => {
+        try {
+          if (bunServer && typeof bunServer.stop === "function") {
+            bunServer.stop(true);
+          }
+        } catch {}
+        process.exit(0);
+      }, shutdownTimeoutMs);
+      if (typeof forceTimer.unref === "function") {
+        forceTimer.unref();
+      }
+    }
+    try {
+      const server = bunServer;
+      if (server && typeof server.stop === "function") {
+        await server.stop(false);
+      }
+    } catch {}
+    if (forceTimer) clearTimeout(forceTimer);
+    // Allow kernel TCP send buffers to flush final chunk/FIN before terminating
+    await new Promise((r) => setTimeout(r, 50));
+    process.exit(0);
+  };
+  process.on("SIGTERM", () => { gracefulShutdown("SIGTERM"); });
+  process.on("SIGINT", () => { gracefulShutdown("SIGINT"); });
   if (process.stdin && typeof process.stdin.on === "function") {
-    process.stdin.on("end", () => process.exit(0));
-    process.stdin.on("close", () => process.exit(0));
+    process.stdin.on("end", () => { gracefulShutdown("stdin-end"); });
+    process.stdin.on("close", () => { gracefulShutdown("stdin-close"); });
     if (typeof process.stdin.unref === "function") {
       process.stdin.unref();
     }

@@ -1,13 +1,13 @@
 import fs from "node:fs";
 import path from "node:path";
-import { isDotEnvFileName } from "./runtime-env.js";
+import { isSensitiveEnvFileName } from "./runtime-env.js";
 
 const IGNORED_OS_BASENAMES = new Set([".ds_store", "thumbs.db"]);
 const warnedCollisionRoots = new Set();
 
 function shouldCopyStaticEntry(srcPath) {
   const baseLower = path.basename(srcPath).toLowerCase();
-  if (IGNORED_OS_BASENAMES.has(baseLower) || isDotEnvFileName(baseLower)) {
+  if (IGNORED_OS_BASENAMES.has(baseLower) || isSensitiveEnvFileName(baseLower)) {
     return false;
   }
   return true;

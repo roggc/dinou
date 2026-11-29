@@ -157,10 +157,14 @@ async function readEdgeStorageOrAsset(storage, key) {
     const item = await storage.get(key);
     if (item && item.content) return item;
   } catch (e) {}
-  const isDeleted =
-    typeof storage.isKeyDeleted === "function"
-      ? await storage.isKeyDeleted(key)
-      : typeof storage.isDeleted === "function" && storage.isDeleted(key);
+  let isDeleted = false;
+  try {
+    isDeleted = Boolean(
+      typeof storage.isKeyDeleted === "function"
+        ? await storage.isKeyDeleted(key)
+        : typeof storage.isDeleted === "function" && storage.isDeleted(key)
+    );
+  } catch (e) {}
   if (isDeleted) {
     return null;
   }
@@ -186,7 +190,9 @@ async function readEdgeStorageOrAsset(storage, key) {
           (isHtmlExpected || (!ct.includes("text/html") && !content.trimStart().startsWith("<")))
         ) {
           const item = { content };
-          await storage.set(cleanKey, content);
+          try {
+            await storage.set(cleanKey, content);
+          } catch (e) {}
           return item;
         }
       }
@@ -567,12 +573,17 @@ async function revalidatePage(reqPath, internalOptions = {}) {
     const oldRscKey = cleanPathKey ? `${cleanPathKey}/page._old.rsc` : "page._old.rsc";
     const legacyRscKey = cleanPathKey ? `${cleanPathKey}/rsc.rsc` : "rsc.rsc";
 
-    let cached = await storage.get(htmlKey);
-    if (!cached && cleanPathKey) {
-      cached = await storage.get(cleanPathKey);
-    }
-    if (!cached) {
-      cached = await storage.get(shellHtmlKey);
+    let cached = null;
+    try {
+      cached = await storage.get(htmlKey);
+      if (!cached && cleanPathKey) {
+        cached = await storage.get(cleanPathKey);
+      }
+      if (!cached) {
+        cached = await storage.get(shellHtmlKey);
+      }
+    } catch (e) {
+      cached = null;
     }
     if (!cached) {
       cached = await readEdgeStorageOrAsset(storage, htmlKey);
@@ -2350,11 +2361,13 @@ async function revalidateTag(tag, options) {
       const targetLayoutPaths = new Map();
       const targetSlotKeys = new Set();
 
-      if (typeof storage.markTagInvalidatedAsync === "function") {
-        await storage.markTagInvalidatedAsync(tag);
-      } else if (typeof storage.markTagInvalidated === "function") {
-        storage.markTagInvalidated(tag);
-      }
+      try {
+        if (typeof storage.markTagInvalidatedAsync === "function") {
+          await storage.markTagInvalidatedAsync(tag);
+        } else if (typeof storage.markTagInvalidated === "function") {
+          storage.markTagInvalidated(tag);
+        }
+      } catch (e) {}
       globalThis[Symbol.for("dinou.slot.recent.fresh")]?.clear?.();
       const slotReg = globalThis[Symbol.for("dinou.slot.registry")];
       if (slotReg && typeof slotReg.entries === "function") {
@@ -2366,14 +2379,23 @@ async function revalidateTag(tag, options) {
         }
       }
 
-      const readKeyOrFallback = async (k) =>
-        (await storage.get(k)) || (await readEdgeStorageOrAsset(storage, k));
+      const readKeyOrFallback = async (k) => {
+        try {
+          const item = await storage.get(k);
+          if (item) return item;
+        } catch (e) {}
+        return await readEdgeStorageOrAsset(storage, k);
+      };
 
       // O(1) inverted tag index fast path (FileSystemStorage & non-disk-hydrated MemoryStorage)
-      const indexedTargets =
-        typeof storage.findTargetsByTag === "function"
-          ? await storage.findTargetsByTag(tag)
-          : null;
+      let indexedTargets = null;
+      if (typeof storage.findTargetsByTag === "function") {
+        try {
+          indexedTargets = await storage.findTargetsByTag(tag);
+        } catch (e) {
+          indexedTargets = null;
+        }
+      }
 
       if (indexedTargets) {
         if (indexedTargets.slotKeys) {
@@ -2403,17 +2425,23 @@ async function revalidateTag(tag, options) {
         let listedMetaMap = null;
         const allKeysSet = new Set();
         if (typeof storage.listKeysWithMetadata === "function") {
-          listedMetaMap = await storage.listKeysWithMetadata();
-          if (listedMetaMap) {
-            for (const k of listedMetaMap.keys()) {
-              allKeysSet.add(k);
+          try {
+            listedMetaMap = await storage.listKeysWithMetadata();
+            if (listedMetaMap) {
+              for (const k of listedMetaMap.keys()) {
+                allKeysSet.add(k);
+              }
             }
+          } catch (e) {
+            listedMetaMap = null;
           }
         }
         if (!listedMetaMap) {
-          for (const k of await storage.keys()) {
-            allKeysSet.add(k);
-          }
+          try {
+            for (const k of await storage.keys()) {
+              allKeysSet.add(k);
+            }
+          } catch (e) {}
         }
         if (!isFsStorage && storage.hydrateFromDisk !== false) {
           try {
@@ -2424,11 +2452,15 @@ async function revalidateTag(tag, options) {
                 const relKey = path
                   .relative(dist2Folder, diskMeta)
                   .replace(/\\/g, "/");
-                const deleted =
-                  typeof storage.isKeyDeleted === "function"
-                    ? await storage.isKeyDeleted(relKey)
-                    : typeof storage.isDeleted === "function" &&
-                      storage.isDeleted(relKey);
+                let deleted = false;
+                try {
+                  deleted = Boolean(
+                    typeof storage.isKeyDeleted === "function"
+                      ? await storage.isKeyDeleted(relKey)
+                      : typeof storage.isDeleted === "function" &&
+                        storage.isDeleted(relKey)
+                  );
+                } catch (e) {}
                 if (!deleted) {
                   allKeysSet.add(relKey);
                 }
@@ -2587,7 +2619,9 @@ async function revalidateTag(tag, options) {
       }
 
       // 1. Delete invalidated slot artifacts first so subsequent layout/page revalidations re-render the fresh slot
-      await Promise.all(Array.from(targetSlotKeys).map((k) => storage.delete(k)));
+      await Promise.all(
+        Array.from(targetSlotKeys).map((k) => Promise.resolve(storage.delete(k)).catch(() => {}))
+      );
 
       // 2. Revalidate affected layouts strictly ancestor-first (sequentially!) so parent shells,
       //    slots, and timestamps always commit before descendants — including on Cloudflare Workers
@@ -2599,7 +2633,11 @@ async function revalidateTag(tag, options) {
         if (!opts?.onlyRefreshSlots) {
           recordClientRevalidationHint("layout", p, sfCallerCtx);
         }
-        await revalidateLayout(p, opts);
+        try {
+          await revalidateLayout(p, opts);
+        } catch (err) {
+          console.warn(`⚠️ [Dinou] revalidateTag("${tag}") layout ${p} failed:`, err?.message || err);
+        }
       }
 
       // 3. Revalidate affected pages sequentially (without deleting metadata.json!)
@@ -2607,7 +2645,11 @@ async function revalidateTag(tag, options) {
         if (!opts?.onlyRefreshSlots) {
           recordClientRevalidationHint("page", p, sfCallerCtx);
         }
-        await revalidatePage(p, opts);
+        try {
+          await revalidatePage(p, opts);
+        } catch (err) {
+          console.warn(`⚠️ [Dinou] revalidateTag("${tag}") page ${p} failed:`, err?.message || err);
+        }
       }
 
       if (
@@ -2639,11 +2681,13 @@ async function revalidateTag(tag, options) {
   }
 
   if (storage) {
-    if (typeof storage.markTagInvalidatedAsync === "function") {
-      await storage.markTagInvalidatedAsync(tag);
-    } else if (typeof storage.markTagInvalidated === "function") {
-      storage.markTagInvalidated(tag);
-    }
+    try {
+      if (typeof storage.markTagInvalidatedAsync === "function") {
+        await storage.markTagInvalidatedAsync(tag);
+      } else if (typeof storage.markTagInvalidated === "function") {
+        storage.markTagInvalidated(tag);
+      }
+    } catch (e) {}
   }
   globalThis[Symbol.for("dinou.slot.recent.fresh")]?.clear?.();
 

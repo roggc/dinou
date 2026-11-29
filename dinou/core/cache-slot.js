@@ -594,10 +594,14 @@ async function getSlotFromStorage(storage, storageKey, knownTags = []) {
     return cached;
   }
 
-  const isDeleted =
-    typeof storage.isKeyDeleted === "function"
-      ? await storage.isKeyDeleted(storageKey)
-      : typeof storage.isDeleted === "function" && storage.isDeleted(storageKey);
+  let isDeleted = false;
+  try {
+    isDeleted = Boolean(
+      typeof storage.isKeyDeleted === "function"
+        ? await storage.isKeyDeleted(storageKey)
+        : typeof storage.isDeleted === "function" && storage.isDeleted(storageKey)
+    );
+  } catch (err) {}
   if (isDeleted) {
     return null;
   }
@@ -646,20 +650,26 @@ async function getSlotFromStorage(storage, storageKey, knownTags = []) {
           const combinedTagList = Array.from(combinedTags).filter(Boolean);
           if (combinedTagList.length > 0) {
             const invTimestamps = await Promise.all(
-              combinedTagList.map((t) =>
-                typeof storage.getTagInvalidatedAtAsync === "function"
-                  ? storage.getTagInvalidatedAtAsync(t)
-                  : typeof storage.getTagInvalidatedAt === "function"
-                  ? storage.getTagInvalidatedAt(t)
-                  : 0
-              )
+              combinedTagList.map(async (t) => {
+                try {
+                  return typeof storage.getTagInvalidatedAtAsync === "function"
+                    ? await storage.getTagInvalidatedAtAsync(t)
+                    : typeof storage.getTagInvalidatedAt === "function"
+                    ? storage.getTagInvalidatedAt(t)
+                    : 0;
+                } catch (e) {
+                  return 0;
+                }
+              })
             );
             if (invTimestamps.some((invAt) => invAt > 0 && invAt >= generatedAt)) {
               return null;
             }
           }
           cached = { content, metadata };
-          await storage.set(cleanKey, content, metadata);
+          try {
+            await storage.set(cleanKey, content, metadata);
+          } catch (e) {}
           return cached;
         }
       }
@@ -689,10 +699,14 @@ async function readMetaFromStorageOrAssets(storage, key) {
     if (item?.metadata && typeof item.metadata === "object") return item.metadata;
     if (item?.content) return JSON.parse(item.content);
   } catch (e) {}
-  const isDeleted =
-    typeof storage.isKeyDeleted === "function"
-      ? await storage.isKeyDeleted(key)
-      : typeof storage.isDeleted === "function" && storage.isDeleted(key);
+  let isDeleted = false;
+  try {
+    isDeleted = Boolean(
+      typeof storage.isKeyDeleted === "function"
+        ? await storage.isKeyDeleted(key)
+        : typeof storage.isDeleted === "function" && storage.isDeleted(key)
+    );
+  } catch (e) {}
   if (isDeleted) return null;
   try {
     const isCfWorkers = isCloudflareWorkersRuntime();
@@ -711,7 +725,9 @@ async function readMetaFromStorageOrAssets(storage, key) {
         const text = await res.text();
         if (text && text.trimStart().startsWith("{")) {
           const parsed = JSON.parse(text);
-          await storage.set(cleanKey, text);
+          try {
+            await storage.set(cleanKey, text);
+          } catch (e) {}
           return parsed;
         }
       }
@@ -1360,8 +1376,13 @@ async function resolveAllCanonicalSlotIdsBatch(rawTagsOrIds, storage) {
           if (missingMetaEntries.length > 0) {
             await Promise.all(
               missingMetaEntries.map(async ({ slotDirId, key }) => {
-                const item =
-                  (await storage.get(key)) || (await readDist2Fallback(storage, key));
+                let item = null;
+                try {
+                  item = await storage.get(key);
+                } catch (e) {}
+                if (!item) {
+                  item = await readDist2Fallback(storage, key);
+                }
                 let meta = item?.metadata;
                 if (!meta && key.endsWith("/slot.metadata.json") && item?.content) {
                   try {
@@ -1380,7 +1401,12 @@ async function resolveAllCanonicalSlotIdsBatch(rawTagsOrIds, storage) {
         } else {
           const preferredKeyBySlot = new Map();
           if (typeof storage.keys === "function") {
-            const keys = await storage.keys("slots/");
+            let keys = [];
+            try {
+              keys = (await storage.keys("slots/")) || [];
+            } catch (e) {
+              keys = [];
+            }
             for (const rawKey of keys) {
               const key = String(rawKey || "").replace(/\\/g, "/");
               if (key.endsWith("/slot.metadata.json")) {
@@ -1402,8 +1428,13 @@ async function resolveAllCanonicalSlotIdsBatch(rawTagsOrIds, storage) {
           if (preferredKeyBySlot.size > 0) {
             await Promise.all(
               Array.from(preferredKeyBySlot.entries()).map(async ([slotDirId, key]) => {
-                const item =
-                  (await storage.get(key)) || (await readDist2Fallback(storage, key));
+                let item = null;
+                try {
+                  item = await storage.get(key);
+                } catch (e) {}
+                if (!item) {
+                  item = await readDist2Fallback(storage, key);
+                }
                 let meta = item?.metadata;
                 if (!meta && key.endsWith("/slot.metadata.json") && item?.content) {
                   try {
@@ -1796,11 +1827,15 @@ async function getSlotJSX(slotId, options = {}) {
               inStaticShell: Boolean(cached?.metadata?.inStaticShell),
               inStaticSuspense: Boolean(cached?.metadata?.inStaticSuspense),
             };
-            await storage.set(storageKey, serialized, freshSlotMeta);
-            if (!storage.baseDir) {
-              try {
-                await storage.set(`slots/${targetId}/slot.metadata.json`, JSON.stringify(freshSlotMeta));
-              } catch (metaErr) {}
+            try {
+              await storage.set(storageKey, serialized, freshSlotMeta);
+              if (!storage.baseDir) {
+                try {
+                  await storage.set(`slots/${targetId}/slot.metadata.json`, JSON.stringify(freshSlotMeta));
+                } catch (metaErr) {}
+              }
+            } catch (writeErr) {
+              console.warn(`[DinouCacheSlot] Failed to persist refreshed slot "${targetId}":`, writeErr?.message || writeErr);
             }
           }
           if (!isEntryNoCache && options.fresh && hasHttpRequest && isLatestGen()) {
@@ -2005,12 +2040,17 @@ async function inspectSlotsFreshness(slotTags, hostGeneratedAt = 0, options = {}
     slotMetaCache = reqCtx._dinouSlotMetaCache.entries;
   }
 
-  const readTagInvAt = async (tag) =>
-    typeof storage.getTagInvalidatedAtAsync === "function"
-      ? await storage.getTagInvalidatedAtAsync(tag)
-      : typeof storage.getTagInvalidatedAt === "function"
-      ? storage.getTagInvalidatedAt(tag)
-      : 0;
+  const readTagInvAt = async (tag) => {
+    try {
+      return typeof storage.getTagInvalidatedAtAsync === "function"
+        ? await storage.getTagInvalidatedAtAsync(tag)
+        : typeof storage.getTagInvalidatedAt === "function"
+        ? storage.getTagInvalidatedAt(tag)
+        : 0;
+    } catch (e) {
+      return 0;
+    }
+  };
 
   const inspectOneTarget = async ([targetId, tagSet]) => {
     const knownTags = Array.from(tagSet);
@@ -2020,10 +2060,14 @@ async function inspectSlotsFreshness(slotTags, hostGeneratedAt = 0, options = {}
     if (!info) {
       const slotMetaRes = await getSlotMetaFromStorage(storage, targetId, knownTags);
       if (!slotMetaRes || !slotMetaRes.exists) {
-        const isDeleted =
-          typeof storage.isKeyDeleted === "function"
-            ? await storage.isKeyDeleted(storageKey)
-            : typeof storage.isDeleted === "function" && storage.isDeleted(storageKey);
+        let isDeleted = false;
+        try {
+          isDeleted = Boolean(
+            typeof storage.isKeyDeleted === "function"
+              ? await storage.isKeyDeleted(storageKey)
+              : typeof storage.isDeleted === "function" && storage.isDeleted(storageKey)
+          );
+        } catch (e) {}
         const tagInvMap = new Map();
         if (!isDeleted && knownTags.length > 0) {
           const invValues = await Promise.all(knownTags.map((t) => readTagInvAt(t)));

@@ -76,7 +76,40 @@ export async function fetch(req) {
 
 // Start standalone server if run directly in Deno
 if (typeof Deno !== "undefined" && typeof Deno.serve === "function" && isMain) {
-  Deno.serve(HOST ? { port: PORT, hostname: HOST } : { port: PORT }, fetch);
+  const server = Deno.serve(
+    HOST ? { port: PORT, hostname: HOST } : { port: PORT },
+    fetch
+  );
+  const rawTimeout = Deno.env.get("DINOU_SHUTDOWN_TIMEOUT_MS");
+  const parsedTimeout = rawTimeout !== undefined && rawTimeout !== "" ? Number(rawTimeout) : 10000;
+  const shutdownTimeoutMs =
+    Number.isFinite(parsedTimeout) && parsedTimeout >= 0 ? Math.floor(parsedTimeout) : 10000;
+  let shuttingDown = false;
+  const gracefulShutdown = async () => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    const forceTimer =
+      shutdownTimeoutMs > 0
+        ? setTimeout(() => {
+            if (typeof Deno.exit === "function") Deno.exit(0);
+          }, shutdownTimeoutMs)
+        : null;
+    try {
+      if (server && typeof server.shutdown === "function") {
+        await server.shutdown();
+      }
+    } catch {}
+    if (forceTimer !== null) clearTimeout(forceTimer);
+    await new Promise((r) => setTimeout(r, 50));
+    if (typeof Deno.exit === "function") Deno.exit(0);
+  };
+  if (typeof Deno.addSignalListener === "function") {
+    for (const sig of ["SIGINT", "SIGTERM"]) {
+      try {
+        Deno.addSignalListener(sig, gracefulShutdown);
+      } catch {}
+    }
+  }
 }
 
 export default {

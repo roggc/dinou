@@ -210,6 +210,20 @@ export interface MemoryStorageOptions {
 export interface RedisStorageOptions {
   prefix?: string;
   hydrateFromDisk?: boolean;
+  /** Per-operation I/O timeout in milliseconds (default: 5000, or `DINOU_STORAGE_TIMEOUT_MS`). Set `0` to disable. */
+  timeoutMs?: number;
+}
+
+export interface CloudflareKVStorageOptions {
+  hydrateFromDisk?: boolean;
+  /** Per-operation I/O timeout in milliseconds (default: 5000, or `DINOU_STORAGE_TIMEOUT_MS`). Set `0` to disable. */
+  timeoutMs?: number;
+}
+
+export interface DenoKVStorageOptions {
+  hydrateFromDisk?: boolean;
+  /** Per-operation I/O timeout in milliseconds (default: 5000, or `DINOU_STORAGE_TIMEOUT_MS`). Set `0` to disable. */
+  timeoutMs?: number;
 }
 
 export abstract class StorageAdapter {
@@ -238,7 +252,8 @@ export class FileSystemStorage extends StorageAdapter {
 }
 
 export class CloudflareKVStorage extends StorageAdapter {
-  constructor(kvNamespace: any);
+  timeoutMs: number;
+  constructor(kvNamespace: any, options?: CloudflareKVStorageOptions);
   get(key: string): Promise<StorageItem | null>;
   set(key: string, content: string, metadata?: any): Promise<void>;
   has(key: string): Promise<boolean>;
@@ -247,7 +262,8 @@ export class CloudflareKVStorage extends StorageAdapter {
 }
 
 export class DenoKVStorage extends StorageAdapter {
-  constructor(kvInstance?: any);
+  timeoutMs: number;
+  constructor(kvInstance?: any, options?: DenoKVStorageOptions);
   get(key: string): Promise<StorageItem | null>;
   set(key: string, content: string, metadata?: any): Promise<void>;
   has(key: string): Promise<boolean>;
@@ -266,6 +282,7 @@ export class MemoryStorage extends StorageAdapter {
 
 export class RedisStorage extends StorageAdapter {
   prefix: string;
+  timeoutMs: number;
   constructor(redisClient: any, prefixOrOptions?: string | RedisStorageOptions);
   get(key: string): Promise<StorageItem | null>;
   set(key: string, content: string, metadata?: any): Promise<void>;

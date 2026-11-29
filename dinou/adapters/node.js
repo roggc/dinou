@@ -40,11 +40,12 @@ if (!fs.existsSync(bundlePath)) {
 
 const serverModule = await import(pathToFileURL(bundlePath).href);
 const PORT = Number(process.env.PORT || 3000);
+const HOST = process.env.HOST || undefined;
 
 if (typeof serverModule.startServer === "function") {
-  await serverModule.startServer(PORT);
+  await serverModule.startServer(PORT, HOST, { exitOnShutdown: true });
 } else if (serverModule.default && typeof serverModule.default.startServer === "function") {
-  await serverModule.default.startServer(PORT);
+  await serverModule.default.startServer(PORT, HOST, { exitOnShutdown: true });
 }
 
 export default serverModule.default || serverModule;
