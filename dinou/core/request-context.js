@@ -143,6 +143,7 @@ const RESERVED_CTX_KEYS = new Set([
   "_hasResolvedSegments",
   "_redirectLocation",
   "_dinouUseIdCount",
+  "_dinouTimedOutStorages",
 ]);
 
 const RESERVED_REQ_KEYS = new Set([

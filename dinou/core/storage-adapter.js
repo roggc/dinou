@@ -5,6 +5,101 @@
 import path from "node:path";
 import fs from "node:fs";
 
+const DEFAULT_REMOTE_STORAGE_TIMEOUT_MS = 5000;
+
+function resolveStorageTimeoutMs(explicitTimeout) {
+  if (explicitTimeout === false || explicitTimeout === 0) {
+    return 0;
+  }
+  if (typeof explicitTimeout === "number" && Number.isFinite(explicitTimeout) && explicitTimeout > 0) {
+    return Math.floor(explicitTimeout);
+  }
+  const envRaw =
+    typeof process !== "undefined" && process && process.env
+      ? process.env.DINOU_STORAGE_TIMEOUT_MS
+      : undefined;
+  if (envRaw !== undefined && envRaw !== "") {
+    const parsed = Number(envRaw);
+    if (Number.isFinite(parsed) && parsed >= 0) {
+      return Math.floor(parsed);
+    }
+  }
+  return DEFAULT_REMOTE_STORAGE_TIMEOUT_MS;
+}
+
+/**
+ * Enforces a bounded wall-clock timeout on a remote storage operation without
+ * leaving dangling timers or unhandled promise rejections if the underlying
+ * promise settles after the deadline.
+ */
+function withStorageTimeout(promiseOrFn, timeoutMs, opLabel = "operation") {
+  let opPromise;
+  try {
+    opPromise = Promise.resolve(
+      typeof promiseOrFn === "function" ? promiseOrFn() : promiseOrFn
+    );
+  } catch (syncErr) {
+    return Promise.reject(syncErr);
+  }
+  if (!timeoutMs || timeoutMs <= 0) {
+    return opPromise;
+  }
+  // Prevent late rejections from becoming UnhandledPromiseRejection after timeout fires
+  opPromise.catch(() => {});
+  let timer = null;
+  const timeoutPromise = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      const err = new Error(
+        `[Dinou Storage] Operation "${opLabel}" timed out after ${timeoutMs}ms`
+      );
+      err.code = "DINOU_STORAGE_TIMEOUT";
+      reject(err);
+    }, timeoutMs);
+  });
+  return Promise.race([opPromise, timeoutPromise]).finally(() => {
+    if (timer !== null) {
+      clearTimeout(timer);
+      timer = null;
+    }
+  });
+}
+
+function runWithRequestScopedTimeout(adapter, opLabel, fn) {
+  let reqStore = null;
+  try {
+    reqStore =
+      typeof globalThis !== "undefined"
+        ? globalThis[Symbol.for("dinou.request.context.storage")]?.getStore?.() || null
+        : null;
+  } catch (e) {
+    reqStore = null;
+  }
+  if (
+    reqStore &&
+    reqStore._dinouTimedOutStorages &&
+    reqStore._dinouTimedOutStorages.has(adapter)
+  ) {
+    const err = new Error(
+      `[Dinou Storage] Operation "${opLabel}" fast-failed (adapter already timed out in this request)`
+    );
+    err.code = "DINOU_STORAGE_TIMEOUT";
+    return Promise.reject(err);
+  }
+  const p = withStorageTimeout(fn, adapter.timeoutMs, opLabel);
+  if (!reqStore) {
+    return p;
+  }
+  return p.catch((err) => {
+    if (err && err.code === "DINOU_STORAGE_TIMEOUT") {
+      if (!reqStore._dinouTimedOutStorages) {
+        reqStore._dinouTimedOutStorages = new Set();
+      }
+      reqStore._dinouTimedOutStorages.add(adapter);
+    }
+    throw err;
+  });
+}
+
 class StorageAdapter {
   constructor() {
     this._deletedKeys = new Set();
@@ -663,7 +758,6 @@ class FileSystemStorage extends StorageAdapter {
     if (!targetPath) {
       throw new Error(`[FileSystemStorage] Refused unsafe cache key outside baseDir: ${String(key)}`);
     }
-    this._unmarkDeleted(key);
     if (fs.existsSync(targetPath) && fs.statSync(targetPath).isDirectory()) {
       targetPath = path.join(targetPath, "index.html");
     }
@@ -672,6 +766,7 @@ class FileSystemStorage extends StorageAdapter {
       fs.mkdirSync(dir, { recursive: true });
     }
     fs.writeFileSync(targetPath, content, "utf8");
+    this._unmarkDeleted(key);
 
     // Only write a companion metadata file if targetPath is NOT itself a metadata file
     const cleanKey = String(key || "").replace(/\\/g, "/");
@@ -751,7 +846,6 @@ class FileSystemStorage extends StorageAdapter {
     if (!targetPath) {
       throw new Error(`[FileSystemStorage] Refused unsafe delete key outside baseDir: ${String(key)}`);
     }
-    this._markDeleted(key);
     let wasDir = false;
     try {
       wasDir = fs.statSync(targetPath).isDirectory();
@@ -759,6 +853,7 @@ class FileSystemStorage extends StorageAdapter {
     if (fs.existsSync(targetPath)) {
       fs.rmSync(targetPath, { force: true, recursive: true });
     }
+    this._markDeleted(key);
     const normSlotKey = String(key || "").replace(/^\/+/, "").replace(/\\/g, "/");
     const isSlotKey = normSlotKey.startsWith("slots/") || normSlotKey.endsWith("/slot.json") || normSlotKey.endsWith("/slot.metadata.json");
     if (isSlotKey) {
@@ -790,9 +885,14 @@ class FileSystemStorage extends StorageAdapter {
     const effectivePrefix = prefix === "dinou_cache" ? "" : prefix;
     const results = [];
     const walk = (dir, rel = "") => {
-      const entries = fs
-        .readdirSync(dir, { withFileTypes: true })
-        .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+      let entries;
+      try {
+        entries = fs
+          .readdirSync(dir, { withFileTypes: true })
+          .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+      } catch (e) {
+        return;
+      }
       for (const entry of entries) {
         const entryRel = rel ? `${rel}/${entry.name}` : entry.name;
         if (entry.isDirectory()) {
@@ -814,9 +914,23 @@ class FileSystemStorage extends StorageAdapter {
  * Cloudflare KV Storage Adapter for Cloudflare Workers.
  */
 class CloudflareKVStorage extends StorageAdapter {
-  constructor(kvNamespace) {
+  constructor(kvNamespace, options = null) {
     super();
     this.kv = kvNamespace;
+    this.timeoutMs = resolveStorageTimeoutMs(
+      options && typeof options === "object" ? options.timeoutMs : undefined
+    );
+    if (
+      options &&
+      typeof options === "object" &&
+      typeof options.hydrateFromDisk === "boolean"
+    ) {
+      this.hydrateFromDisk = options.hydrateFromDisk;
+    }
+  }
+
+  _run(opLabel, fn) {
+    return runWithRequestScopedTimeout(this, `CloudflareKV.${opLabel}`, fn);
   }
 
   _getKv() {
@@ -888,14 +1002,14 @@ class CloudflareKVStorage extends StorageAdapter {
   async _safeKvPut(kv, key, content, metadata = null) {
     if (!key) return false;
     if (!metadata) {
-      await kv.put(key, content);
+      await this._run("put", () => kv.put(key, content));
       return false;
     }
     let metaJson = "";
     try {
       metaJson = JSON.stringify(metadata);
     } catch (e) {
-      await kv.put(key, content);
+      await this._run("put", () => kv.put(key, content));
       return false;
     }
     const metaBytes =
@@ -904,7 +1018,7 @@ class CloudflareKVStorage extends StorageAdapter {
         : metaJson.length;
     if (metaBytes <= 1024) {
       try {
-        await kv.put(key, content, { metadata });
+        await this._run("put", () => kv.put(key, content, { metadata }));
         return false;
       } catch (e) {
         if (!/metadata|413|1024/i.test(String(e?.message || e))) {
@@ -912,7 +1026,7 @@ class CloudflareKVStorage extends StorageAdapter {
         }
       }
     }
-    await kv.put(key, content);
+    await this._run("put", () => kv.put(key, content));
     return true;
   }
 
@@ -921,7 +1035,7 @@ class CloudflareKVStorage extends StorageAdapter {
     const kv = this._getKv();
     if (tag && kv && typeof kv.put === "function") {
       const ts = String(this.getTagInvalidatedAt(tag) || Date.now());
-      Promise.resolve(kv.put(this._tagInvKey(tag), ts)).catch(() => {});
+      this._run("markTagInvalidated", () => kv.put(this._tagInvKey(tag), ts)).catch(() => {});
     }
   }
 
@@ -931,7 +1045,7 @@ class CloudflareKVStorage extends StorageAdapter {
     if (tag && kv && typeof kv.put === "function") {
       const ts = String(this.getTagInvalidatedAt(tag) || Date.now());
       try {
-        await kv.put(this._tagInvKey(tag), ts);
+        await this._run("markTagInvalidatedAsync", () => kv.put(this._tagInvKey(tag), ts));
       } catch (e) {}
     }
   }
@@ -943,7 +1057,7 @@ class CloudflareKVStorage extends StorageAdapter {
       return localTs;
     }
     try {
-      const remoteRaw = await kv.get(this._tagInvKey(tag));
+      const remoteRaw = await this._run("getTagInvalidatedAt", () => kv.get(this._tagInvKey(tag)));
       const remoteTs = remoteRaw ? Number(remoteRaw) || 0 : 0;
       return Math.max(localTs, remoteTs);
     } catch (e) {
@@ -957,7 +1071,7 @@ class CloudflareKVStorage extends StorageAdapter {
     if (!kv || typeof kv.get !== "function") return false;
     const cleanKey = this._cleanKey(key);
     try {
-      const val = await kv.get(this._tombstoneKey(cleanKey));
+      const val = await this._run("isKeyDeleted", () => kv.get(this._tombstoneKey(cleanKey)));
       return val !== null && val !== undefined;
     } catch (e) {
       return false;
@@ -971,11 +1085,11 @@ class CloudflareKVStorage extends StorageAdapter {
     let matchedKey = cleanKey;
     let res = null;
     if (cleanKey) {
-      res = await kv.getWithMetadata(cleanKey, "text");
+      res = await this._run("getWithMetadata", () => kv.getWithMetadata(cleanKey, "text"));
     }
     if ((!res || res.value === null) && !cleanKey.includes(".")) {
       matchedKey = cleanKey ? `${cleanKey}/index.html` : "index.html";
-      res = await kv.getWithMetadata(matchedKey, "text");
+      res = await this._run("getWithMetadata", () => kv.getWithMetadata(matchedKey, "text"));
     }
     if (!res || res.value === null) return null;
     let metadata = res.metadata || null;
@@ -983,7 +1097,7 @@ class CloudflareKVStorage extends StorageAdapter {
       const compMetaKey = this._companionMetaKey(matchedKey);
       if (compMetaKey && typeof kv.get === "function") {
         try {
-          const rawMeta = await kv.get(compMetaKey);
+          const rawMeta = await this._run("getCompanionMeta", () => kv.get(compMetaKey));
           if (rawMeta) metadata = JSON.parse(rawMeta);
         } catch (e) {}
       }
@@ -995,12 +1109,15 @@ class CloudflareKVStorage extends StorageAdapter {
   }
 
   async set(key, content, metadata = null) {
-    this._unmarkDeleted(key);
     const kv = this._getKv();
-    if (!kv) return;
+    if (!kv) {
+      this._unmarkDeleted(key);
+      return;
+    }
     const cleanKey = this._cleanKey(key);
     const primaryKey = cleanKey || "index.html";
     const overflowed = await this._safeKvPut(kv, primaryKey, content, metadata);
+    this._unmarkDeleted(key);
     const tombstonesToClear = [
       this._tombstoneKey(cleanKey),
       ...(primaryKey !== cleanKey ? [this._tombstoneKey(primaryKey)] : []),
@@ -1016,14 +1133,16 @@ class CloudflareKVStorage extends StorageAdapter {
       const compMetaKey = this._companionMetaKey(primaryKey);
       if (compMetaKey) {
         try {
-          await kv.put(compMetaKey, JSON.stringify(metadata));
+          await this._run("putCompanionMeta", () => kv.put(compMetaKey, JSON.stringify(metadata)));
           tombstonesToClear.push(this._tombstoneKey(compMetaKey));
         } catch (e) {}
       }
     }
     if (typeof kv.delete === "function") {
       await Promise.all(
-        tombstonesToClear.map((tk) => Promise.resolve(kv.delete(tk)).catch(() => {}))
+        tombstonesToClear.map((tk) =>
+          this._run("clearTombstone", () => kv.delete(tk)).catch(() => {})
+        )
       );
     }
   }
@@ -1033,12 +1152,12 @@ class CloudflareKVStorage extends StorageAdapter {
     if (!kv) return false;
     const cleanKey = this._cleanKey(key);
     if (cleanKey) {
-      const val = await kv.get(cleanKey);
+      const val = await this._run("has", () => kv.get(cleanKey));
       if (val !== null) return true;
     }
     if (!cleanKey.includes(".")) {
-      const fallbackVal = await kv.get(
-        cleanKey ? `${cleanKey}/index.html` : "index.html"
+      const fallbackVal = await this._run("has", () =>
+        kv.get(cleanKey ? `${cleanKey}/index.html` : "index.html")
       );
       return fallbackVal !== null;
     }
@@ -1046,25 +1165,41 @@ class CloudflareKVStorage extends StorageAdapter {
   }
 
   async delete(key) {
-    this._markDeleted(key);
     const kv = this._getKv();
-    if (!kv) return;
+    if (!kv) {
+      this._markDeleted(key);
+      return;
+    }
     const cleanKey = this._cleanKey(key);
     const targets = [cleanKey, ...this._companionKeys(cleanKey)];
+    let anySucceeded = false;
+    let lastError = null;
     await Promise.all(
       targets.map(async (tk) => {
         if (tk) {
           try {
-            await kv.delete(tk);
-          } catch (e) {}
+            await this._run("delete", () => kv.delete(tk));
+            anySucceeded = true;
+          } catch (e) {
+            lastError = e;
+          }
         }
         try {
           if (typeof kv.put === "function") {
-            await kv.put(this._tombstoneKey(tk), String(Date.now()));
+            await this._run("putTombstone", () =>
+              kv.put(this._tombstoneKey(tk), String(Date.now()))
+            );
+            anySucceeded = true;
           }
-        } catch (e) {}
+        } catch (e) {
+          lastError = e;
+        }
       })
     );
+    if (!anySucceeded && lastError) {
+      throw lastError;
+    }
+    this._markDeleted(key);
   }
 
   async listSlotMetadataEntries() {
@@ -1076,7 +1211,7 @@ class CloudflareKVStorage extends StorageAdapter {
       while (true) {
         const options = { prefix: "slots/" };
         if (cursor) options.cursor = cursor;
-        const res = await kv.list(options);
+        const res = await this._run("listSlots", () => kv.list(options));
         if (res && Array.isArray(res.keys)) {
           for (const k of res.keys) {
             if (!k || typeof k.name !== "string") continue;
@@ -1118,8 +1253,8 @@ class CloudflareKVStorage extends StorageAdapter {
         const options = {};
         if (effectivePrefix) options.prefix = effectivePrefix;
         if (cursor) options.cursor = cursor;
-        const res = await kv.list(
-          Object.keys(options).length > 0 ? options : undefined
+        const res = await this._run("listWithMetadata", () =>
+          kv.list(Object.keys(options).length > 0 ? options : undefined)
         );
         if (res && Array.isArray(res.keys)) {
           for (const k of res.keys) {
@@ -1158,8 +1293,8 @@ class CloudflareKVStorage extends StorageAdapter {
         const options = {};
         if (effectivePrefix) options.prefix = effectivePrefix;
         if (cursor) options.cursor = cursor;
-        const res = await kv.list(
-          Object.keys(options).length > 0 ? options : undefined
+        const res = await this._run("keys", () =>
+          kv.list(Object.keys(options).length > 0 ? options : undefined)
         );
         if (res && Array.isArray(res.keys)) {
           for (const k of res.keys) {
@@ -1374,6 +1509,11 @@ class RedisStorage extends StorageAdapter {
         : prefixOrOptions && typeof prefixOrOptions.prefix === "string"
         ? prefixOrOptions.prefix
         : "dinou:cache:";
+    this.timeoutMs = resolveStorageTimeoutMs(
+      prefixOrOptions && typeof prefixOrOptions === "object"
+        ? prefixOrOptions.timeoutMs
+        : undefined
+    );
     if (
       prefixOrOptions &&
       typeof prefixOrOptions === "object" &&
@@ -1381,6 +1521,10 @@ class RedisStorage extends StorageAdapter {
     ) {
       this.hydrateFromDisk = prefixOrOptions.hydrateFromDisk;
     }
+  }
+
+  _run(opLabel, fn) {
+    return runWithRequestScopedTimeout(this, `Redis.${opLabel}`, fn);
   }
 
   _cleanKey(key) {
@@ -1423,7 +1567,7 @@ class RedisStorage extends StorageAdapter {
     super.markTagInvalidated(tag);
     if (tag && this.redis && typeof this.redis.set === "function") {
       const ts = String(this.getTagInvalidatedAt(tag) || Date.now());
-      Promise.resolve(this.redis.set(this._tagInvKey(tag), ts)).catch(() => {});
+      this._run("markTagInvalidated", () => this.redis.set(this._tagInvKey(tag), ts)).catch(() => {});
     }
   }
 
@@ -1432,7 +1576,7 @@ class RedisStorage extends StorageAdapter {
     if (tag && this.redis && typeof this.redis.set === "function") {
       const ts = String(this.getTagInvalidatedAt(tag) || Date.now());
       try {
-        await this.redis.set(this._tagInvKey(tag), ts);
+        await this._run("markTagInvalidatedAsync", () => this.redis.set(this._tagInvKey(tag), ts));
       } catch (e) {}
     }
   }
@@ -1443,7 +1587,7 @@ class RedisStorage extends StorageAdapter {
       return localTs;
     }
     try {
-      const remoteRaw = await this.redis.get(this._tagInvKey(tag));
+      const remoteRaw = await this._run("getTagInvalidatedAt", () => this.redis.get(this._tagInvKey(tag)));
       const remoteTs = remoteRaw ? Number(remoteRaw) || 0 : 0;
       return Math.max(localTs, remoteTs);
     } catch (e) {
@@ -1457,11 +1601,11 @@ class RedisStorage extends StorageAdapter {
     const cleanKey = this._cleanKey(key);
     try {
       if (typeof this.redis.exists === "function") {
-        const ex = await this.redis.exists(this._tombstoneKey(cleanKey));
+        const ex = await this._run("isKeyDeleted", () => this.redis.exists(this._tombstoneKey(cleanKey)));
         return Boolean(ex && Number(ex) > 0);
       }
       if (typeof this.redis.get === "function") {
-        const val = await this.redis.get(this._tombstoneKey(cleanKey));
+        const val = await this._run("isKeyDeleted", () => this.redis.get(this._tombstoneKey(cleanKey)));
         return val !== null && val !== undefined;
       }
     } catch (e) {}
@@ -1469,7 +1613,7 @@ class RedisStorage extends StorageAdapter {
   }
 
   async _readRaw(cleanKey) {
-    const raw = await this.redis.get(this._k(cleanKey));
+    const raw = await this._run("get", () => this.redis.get(this._k(cleanKey)));
     if (!raw) return null;
     try {
       return JSON.parse(raw);
@@ -1489,18 +1633,21 @@ class RedisStorage extends StorageAdapter {
   }
 
   async set(key, content, metadata = null) {
-    this._unmarkDeleted(key);
-    if (!this.redis) return;
+    if (!this.redis) {
+      this._unmarkDeleted(key);
+      return;
+    }
     const cleanKey = this._cleanKey(key);
     const value = JSON.stringify({ content, metadata });
-    await this.redis.set(this._k(cleanKey), value);
+    await this._run("set", () => this.redis.set(this._k(cleanKey), value));
+    this._unmarkDeleted(key);
     const tombstonesToClear = [this._tombstoneKey(cleanKey)];
     if (cleanKey.endsWith("/index.html")) {
       const folderKey = cleanKey.slice(0, -11);
-      await this.redis.set(this._k(folderKey), value);
+      await this._run("setFolderAlias", () => this.redis.set(this._k(folderKey), value));
       tombstonesToClear.push(this._tombstoneKey(folderKey));
     } else if (cleanKey === "index.html") {
-      await this.redis.set(this._k(""), value);
+      await this._run("setRootAlias", () => this.redis.set(this._k(""), value));
       tombstonesToClear.push(this._tombstoneKey(""));
     } else if (!cleanKey.includes(".")) {
       tombstonesToClear.push(
@@ -1514,7 +1661,9 @@ class RedisStorage extends StorageAdapter {
     }
     if (typeof this.redis.del === "function") {
       await Promise.all(
-        tombstonesToClear.map((tk) => Promise.resolve(this.redis.del(tk)).catch(() => {}))
+        tombstonesToClear.map((tk) =>
+          this._run("clearTombstone", () => this.redis.del(tk)).catch(() => {})
+        )
       );
     }
   }
@@ -1522,33 +1671,49 @@ class RedisStorage extends StorageAdapter {
   async has(key) {
     if (!this.redis) return false;
     const cleanKey = this._cleanKey(key);
-    const existsDirect = await this.redis.exists(this._k(cleanKey));
+    const existsDirect = await this._run("has", () => this.redis.exists(this._k(cleanKey)));
     if (existsDirect && Number(existsDirect) > 0) return true;
     if (!cleanKey.includes(".")) {
       const fallback = cleanKey ? `${cleanKey}/index.html` : "index.html";
-      const existsFallback = await this.redis.exists(this._k(fallback));
+      const existsFallback = await this._run("has", () => this.redis.exists(this._k(fallback)));
       return Boolean(existsFallback && Number(existsFallback) > 0);
     }
     return false;
   }
 
   async delete(key) {
-    this._markDeleted(key);
-    if (!this.redis) return;
+    if (!this.redis) {
+      this._markDeleted(key);
+      return;
+    }
     const cleanKey = this._cleanKey(key);
     const targets = [cleanKey, ...this._companionKeys(cleanKey)];
+    let anySucceeded = false;
+    let lastError = null;
     await Promise.all(
       targets.map(async (tk) => {
         try {
-          await this.redis.del(this._k(tk));
-        } catch (e) {}
+          await this._run("del", () => this.redis.del(this._k(tk)));
+          anySucceeded = true;
+        } catch (e) {
+          lastError = e;
+        }
         try {
           if (typeof this.redis.set === "function") {
-            await this.redis.set(this._tombstoneKey(tk), String(Date.now()));
+            await this._run("setTombstone", () =>
+              this.redis.set(this._tombstoneKey(tk), String(Date.now()))
+            );
+            anySucceeded = true;
           }
-        } catch (e) {}
+        } catch (e) {
+          lastError = e;
+        }
       })
     );
+    if (!anySucceeded && lastError) {
+      throw lastError;
+    }
+    this._markDeleted(key);
   }
 
   async keys(prefix = "") {
@@ -1561,48 +1726,50 @@ class RedisStorage extends StorageAdapter {
     const rawKeys = [];
 
     try {
-      if (typeof this.redis.scanIterator === "function") {
-        for await (const item of this.redis.scanIterator({
-          MATCH: matchPattern,
-          COUNT: 100,
-        })) {
-          if (Array.isArray(item)) rawKeys.push(...item);
-          else if (typeof item === "string") rawKeys.push(item);
-        }
-      } else if (typeof this.redis.scanStream === "function") {
-        for await (const batch of this.redis.scanStream({
-          match: matchPattern,
-          count: 100,
-        })) {
-          if (Array.isArray(batch)) rawKeys.push(...batch);
-          else if (typeof batch === "string") rawKeys.push(batch);
-        }
-      } else if (typeof this.redis.keys === "function") {
-        const list = await this.redis.keys(matchPattern);
-        if (Array.isArray(list)) rawKeys.push(...list);
-      } else if (typeof this.redis.scan === "function") {
-        let cursor = "0";
-        do {
-          let scanRes;
-          try {
-            scanRes = await this.redis.scan(cursor, "MATCH", matchPattern, "COUNT", 100);
-          } catch (e) {
-            scanRes = await this.redis.scan(Number(cursor) || 0, {
-              MATCH: matchPattern,
-              COUNT: 100,
-            });
+      await this._run("keys", async () => {
+        if (typeof this.redis.scanIterator === "function") {
+          for await (const item of this.redis.scanIterator({
+            MATCH: matchPattern,
+            COUNT: 100,
+          })) {
+            if (Array.isArray(item)) rawKeys.push(...item);
+            else if (typeof item === "string") rawKeys.push(item);
           }
-          if (Array.isArray(scanRes)) {
-            cursor = String(scanRes[0]);
-            if (Array.isArray(scanRes[1])) rawKeys.push(...scanRes[1]);
-          } else if (scanRes && typeof scanRes === "object") {
-            cursor = String(scanRes.cursor);
-            if (Array.isArray(scanRes.keys)) rawKeys.push(...scanRes.keys);
-          } else {
-            break;
+        } else if (typeof this.redis.scanStream === "function") {
+          for await (const batch of this.redis.scanStream({
+            match: matchPattern,
+            count: 100,
+          })) {
+            if (Array.isArray(batch)) rawKeys.push(...batch);
+            else if (typeof batch === "string") rawKeys.push(batch);
           }
-        } while (cursor !== "0");
-      }
+        } else if (typeof this.redis.keys === "function") {
+          const list = await this.redis.keys(matchPattern);
+          if (Array.isArray(list)) rawKeys.push(...list);
+        } else if (typeof this.redis.scan === "function") {
+          let cursor = "0";
+          do {
+            let scanRes;
+            try {
+              scanRes = await this.redis.scan(cursor, "MATCH", matchPattern, "COUNT", 100);
+            } catch (e) {
+              scanRes = await this.redis.scan(Number(cursor) || 0, {
+                MATCH: matchPattern,
+                COUNT: 100,
+              });
+            }
+            if (Array.isArray(scanRes)) {
+              cursor = String(scanRes[0]);
+              if (Array.isArray(scanRes[1])) rawKeys.push(...scanRes[1]);
+            } else if (scanRes && typeof scanRes === "object") {
+              cursor = String(scanRes.cursor);
+              if (Array.isArray(scanRes.keys)) rawKeys.push(...scanRes.keys);
+            } else {
+              break;
+            }
+          } while (cursor !== "0");
+        }
+      });
     } catch (e) {
       return [];
     }
@@ -1634,6 +1801,9 @@ class DenoKVStorage extends StorageAdapter {
   constructor(kvInstance = null, options = null) {
     super();
     this.kv = kvInstance;
+    this.timeoutMs = resolveStorageTimeoutMs(
+      options && typeof options === "object" ? options.timeoutMs : undefined
+    );
     if (
       options &&
       typeof options === "object" &&
@@ -1643,18 +1813,22 @@ class DenoKVStorage extends StorageAdapter {
     }
   }
 
+  _run(opLabel, fn) {
+    return runWithRequestScopedTimeout(this, `DenoKV.${opLabel}`, fn);
+  }
+
   async _getKV() {
     if (!this.kv) {
       if (typeof Deno !== "undefined" && typeof Deno.openKv === "function") {
         const kvUrl = Deno.env.get("DENO_KV_URL");
         if (kvUrl) {
-          this.kv = await Deno.openKv(kvUrl);
+          this.kv = await this._run("openKv", () => Deno.openKv(kvUrl));
         } else if (Deno.env.get("DENO_DEPLOYMENT_ID")) {
-          this.kv = await Deno.openKv();
+          this.kv = await this._run("openKv", () => Deno.openKv());
         } else {
           const cwd = typeof Deno.cwd === "function" ? Deno.cwd() : process.cwd();
           const kvPath = Deno.env.get("DENO_KV_PATH") || path.resolve(cwd, ".dinou/kv.db");
-          this.kv = await Deno.openKv(kvPath);
+          this.kv = await this._run("openKv", () => Deno.openKv(kvPath));
         }
       }
     }
@@ -1700,7 +1874,7 @@ class DenoKVStorage extends StorageAdapter {
     this._getKV()
       .then((kv) => {
         if (kv && typeof kv.set === "function") {
-          return kv.set(this._tagInvKey(tag), ts);
+          return this._run("markTagInvalidated", () => kv.set(this._tagInvKey(tag), ts));
         }
       })
       .catch(() => {});
@@ -1709,21 +1883,21 @@ class DenoKVStorage extends StorageAdapter {
   async markTagInvalidatedAsync(tag) {
     super.markTagInvalidated(tag);
     if (!tag) return;
-    const kv = await this._getKV();
-    if (!kv || typeof kv.set !== "function") return;
-    const ts = String(this.getTagInvalidatedAt(tag) || Date.now());
     try {
-      await kv.set(this._tagInvKey(tag), ts);
+      const kv = await this._getKV();
+      if (!kv || typeof kv.set !== "function") return;
+      const ts = String(this.getTagInvalidatedAt(tag) || Date.now());
+      await this._run("markTagInvalidatedAsync", () => kv.set(this._tagInvKey(tag), ts));
     } catch (e) {}
   }
 
   async getTagInvalidatedAtAsync(tag) {
     const localTs = this.getTagInvalidatedAt(tag);
     if (!tag) return localTs;
-    const kv = await this._getKV();
-    if (!kv || typeof kv.get !== "function") return localTs;
     try {
-      const res = await kv.get(this._tagInvKey(tag));
+      const kv = await this._getKV();
+      if (!kv || typeof kv.get !== "function") return localTs;
+      const res = await this._run("getTagInvalidatedAt", () => kv.get(this._tagInvKey(tag)));
       const remoteTs =
         res && res.value !== null && res.value !== undefined
           ? Number(res.value) || 0
@@ -1736,11 +1910,11 @@ class DenoKVStorage extends StorageAdapter {
 
   async isKeyDeleted(key) {
     if (this.isDeleted(key)) return true;
-    const kv = await this._getKV();
-    if (!kv || typeof kv.get !== "function") return false;
-    const cleanKey = this._cleanKey(key);
     try {
-      const res = await kv.get(this._tombstoneKey(cleanKey));
+      const kv = await this._getKV();
+      if (!kv || typeof kv.get !== "function") return false;
+      const cleanKey = this._cleanKey(key);
+      const res = await this._run("isKeyDeleted", () => kv.get(this._tombstoneKey(cleanKey)));
       return Boolean(res && res.value !== null && res.value !== undefined);
     } catch (e) {
       return false;
@@ -1752,10 +1926,10 @@ class DenoKVStorage extends StorageAdapter {
     if (!kv) return null;
     const cleanKey = this._cleanKey(key);
     let matchedKey = cleanKey;
-    let res = await kv.get(["dinou_cache", cleanKey]);
+    let res = await this._run("get", () => kv.get(["dinou_cache", cleanKey]));
     if ((!res || res.value === null) && !cleanKey.includes(".")) {
       matchedKey = cleanKey ? `${cleanKey}/index.html` : "index.html";
-      res = await kv.get(["dinou_cache", matchedKey]);
+      res = await this._run("get", () => kv.get(["dinou_cache", matchedKey]));
     }
     if (!res || res.value === null) return null;
     const val = res.value;
@@ -1764,7 +1938,9 @@ class DenoKVStorage extends StorageAdapter {
       if (totalChunks <= 0) return null;
       const chunkPromises = [];
       for (let i = 0; i < totalChunks; i++) {
-        chunkPromises.push(kv.get(["dinou_cache_chunk", matchedKey, i]));
+        chunkPromises.push(
+          this._run("getChunk", () => kv.get(["dinou_cache_chunk", matchedKey, i]))
+        );
       }
       const chunkResults = await Promise.all(chunkPromises);
       let fullContent = "";
@@ -1789,7 +1965,9 @@ class DenoKVStorage extends StorageAdapter {
     if (!slotId) return null;
     const kv = await this._getKV();
     if (!kv) return null;
-    const res = await kv.get(["dinou_cache", `slots/${slotId}/slot.json`]);
+    const res = await this._run("getSlotMetadata", () =>
+      kv.get(["dinou_cache", `slots/${slotId}/slot.json`])
+    );
     if (!res || res.value === null || res.value === undefined) return null;
     const val = res.value;
     if (val && typeof val === "object" && val.chunked) {
@@ -1807,16 +1985,18 @@ class DenoKVStorage extends StorageAdapter {
   }
 
   async set(key, content, metadata = null) {
-    this._unmarkDeleted(key);
     const kv = await this._getKV();
-    if (!kv) return;
+    if (!kv) {
+      this._unmarkDeleted(key);
+      return;
+    }
     const cleanKey = this._cleanKey(key);
     const KV_CHUNK_SIZE = 16384;
 
     const writeKey = async (targetKey) => {
       let prevChunks = 0;
       try {
-        const prev = await kv.get(["dinou_cache", targetKey]);
+        const prev = await this._run("getPrevChunks", () => kv.get(["dinou_cache", targetKey]));
         if (prev && prev.value && prev.value.chunked) {
           prevChunks = Number(prev.value.totalChunks) || 0;
         }
@@ -1848,34 +2028,39 @@ class DenoKVStorage extends StorageAdapter {
           atomic.delete(["dinou_cache_chunk", targetKey, i]);
         }
         atomic.delete(this._tombstoneKey(targetKey));
-        await atomic.commit();
+        await this._run("atomicSet", () => atomic.commit());
       } else {
         if (isChunked) {
           for (let i = 0; i < totalChunks; i++) {
             const chunk = content.slice(i * KV_CHUNK_SIZE, (i + 1) * KV_CHUNK_SIZE);
-            await kv.set(["dinou_cache_chunk", targetKey, i], chunk);
+            await this._run("setChunk", () => kv.set(["dinou_cache_chunk", targetKey, i], chunk));
           }
-          await kv.set(["dinou_cache", targetKey], {
-            chunked: true,
-            totalChunks,
-            metadata,
-          });
+          await this._run("set", () =>
+            kv.set(["dinou_cache", targetKey], {
+              chunked: true,
+              totalChunks,
+              metadata,
+            })
+          );
         } else {
-          await kv.set(["dinou_cache", targetKey], {
-            chunked: false,
-            content,
-            metadata,
-          });
+          await this._run("set", () =>
+            kv.set(["dinou_cache", targetKey], {
+              chunked: false,
+              content,
+              metadata,
+            })
+          );
         }
         for (let i = totalChunks; i < prevChunks; i++) {
-          await kv.delete(["dinou_cache_chunk", targetKey, i]);
+          await this._run("deleteOldChunk", () => kv.delete(["dinou_cache_chunk", targetKey, i]));
         }
-        await kv.delete(this._tombstoneKey(targetKey));
+        await this._run("clearTombstone", () => kv.delete(this._tombstoneKey(targetKey)));
       }
     };
 
     const writtenKeys = new Set([cleanKey]);
     await writeKey(cleanKey);
+    this._unmarkDeleted(key);
 
     if (cleanKey.endsWith("/index.html")) {
       const folderKey = cleanKey.slice(0, -11);
@@ -1892,7 +2077,7 @@ class DenoKVStorage extends StorageAdapter {
     if (extraTombstonesToClear.length > 0 && typeof kv.delete === "function") {
       await Promise.all(
         extraTombstonesToClear.map((tk) =>
-          Promise.resolve(kv.delete(this._tombstoneKey(tk))).catch(() => {})
+          this._run("clearTombstone", () => kv.delete(this._tombstoneKey(tk))).catch(() => {})
         )
       );
     }
@@ -1902,19 +2087,23 @@ class DenoKVStorage extends StorageAdapter {
     const kv = await this._getKV();
     if (!kv) return false;
     const cleanKey = this._cleanKey(key);
-    const res = await kv.get(["dinou_cache", cleanKey]);
+    const res = await this._run("has", () => kv.get(["dinou_cache", cleanKey]));
     if (res && res.value !== null) return true;
     if (!cleanKey.includes(".")) {
-      const fallbackRes = await kv.get(["dinou_cache", cleanKey ? `${cleanKey}/index.html` : "index.html"]);
+      const fallbackRes = await this._run("has", () =>
+        kv.get(["dinou_cache", cleanKey ? `${cleanKey}/index.html` : "index.html"])
+      );
       return Boolean(fallbackRes && fallbackRes.value !== null);
     }
     return false;
   }
 
   async delete(key) {
-    this._markDeleted(key);
     const kv = await this._getKV();
-    if (!kv) return;
+    if (!kv) {
+      this._markDeleted(key);
+      return;
+    }
     const cleanKey = this._cleanKey(key);
     const ts = String(Date.now());
     const targets = Array.from(new Set([cleanKey, ...this._companionKeys(cleanKey)]));
@@ -1922,7 +2111,7 @@ class DenoKVStorage extends StorageAdapter {
     const delKey = async (targetKey) => {
       let prevChunks = 0;
       try {
-        const res = await kv.get(["dinou_cache", targetKey]);
+        const res = await this._run("getPrevChunks", () => kv.get(["dinou_cache", targetKey]));
         if (res && res.value && res.value.chunked) {
           prevChunks = Number(res.value.totalChunks) || 0;
         }
@@ -1935,43 +2124,46 @@ class DenoKVStorage extends StorageAdapter {
         }
         atomic.delete(["dinou_cache", targetKey]);
         atomic.set(this._tombstoneKey(targetKey), ts);
-        await atomic.commit();
+        await this._run("atomicDelete", () => atomic.commit());
       } else {
         for (let i = 0; i < prevChunks; i++) {
-          await kv.delete(["dinou_cache_chunk", targetKey, i]);
+          await this._run("deleteChunk", () => kv.delete(["dinou_cache_chunk", targetKey, i]));
         }
-        await kv.delete(["dinou_cache", targetKey]);
+        await this._run("delete", () => kv.delete(["dinou_cache", targetKey]));
         if (typeof kv.set === "function") {
-          await kv.set(this._tombstoneKey(targetKey), ts);
+          await this._run("setTombstone", () => kv.set(this._tombstoneKey(targetKey), ts));
         }
       }
     };
 
     await Promise.all(targets.map((tk) => delKey(tk)));
+    this._markDeleted(key);
   }
 
   async keys(prefix = "") {
-    const kv = await this._getKV();
-    if (!kv) return [];
-    const normPrefix =
-      !prefix || prefix === "dinou_cache"
-        ? ""
-        : String(prefix).replace(/\\/g, "/").replace(/^\/+/, "");
     try {
-      const entries = kv.list({ prefix: ["dinou_cache"] });
-      const result = [];
-      for await (const entry of entries) {
-        if (entry.key && entry.key.length >= 2 && typeof entry.key[1] === "string") {
-          const k = entry.key[1];
-          if (k.startsWith("__tombstone__:") || k.startsWith("__tag_inv__:")) {
-            continue;
-          }
-          if (!normPrefix || k.startsWith(normPrefix)) {
-            result.push(k);
+      const kv = await this._getKV();
+      if (!kv) return [];
+      const normPrefix =
+        !prefix || prefix === "dinou_cache"
+          ? ""
+          : String(prefix).replace(/\\/g, "/").replace(/^\/+/, "");
+      return await this._run("keys", async () => {
+        const entries = kv.list({ prefix: ["dinou_cache"] });
+        const result = [];
+        for await (const entry of entries) {
+          if (entry.key && entry.key.length >= 2 && typeof entry.key[1] === "string") {
+            const k = entry.key[1];
+            if (k.startsWith("__tombstone__:") || k.startsWith("__tag_inv__:")) {
+              continue;
+            }
+            if (!normPrefix || k.startsWith(normPrefix)) {
+              result.push(k);
+            }
           }
         }
-      }
-      return result;
+        return result;
+      });
     } catch (e) {
       return [];
     }
@@ -2168,6 +2360,8 @@ async function readDist2Fallback(storage, key, knownTags = []) {
 }
 
 export {
+  DEFAULT_REMOTE_STORAGE_TIMEOUT_MS,
+  withStorageTimeout,
   StorageAdapter,
   FileSystemStorage,
   CloudflareKVStorage,
@@ -2180,6 +2374,8 @@ export {
   readDist2Fallback,
 };
 export default {
+  DEFAULT_REMOTE_STORAGE_TIMEOUT_MS,
+  withStorageTimeout,
   StorageAdapter,
   FileSystemStorage,
   CloudflareKVStorage,

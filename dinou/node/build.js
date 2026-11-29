@@ -184,11 +184,47 @@ export async function fetch(req) {
 }
 
 const PORT = Number(process.env.PORT || 3000);
+const DEFAULT_SHUTDOWN_TIMEOUT_MS = 10000;
+
+function resolveShutdownTimeoutMs(explicitMs) {
+  if (typeof explicitMs === "number" && Number.isFinite(explicitMs) && explicitMs >= 0) {
+    return Math.floor(explicitMs);
+  }
+  const raw = process.env.DINOU_SHUTDOWN_TIMEOUT_MS;
+  if (raw !== undefined && raw !== "") {
+    const parsed = Number(raw);
+    if (Number.isFinite(parsed) && parsed >= 0) {
+      return Math.floor(parsed);
+    }
+  }
+  return DEFAULT_SHUTDOWN_TIMEOUT_MS;
+}
 
 const nodeMiddlewares = [];
 
-export async function startServer(port = PORT, host = process.env.HOST || undefined) {
+export async function startServer(port = PORT, host = process.env.HOST || undefined, options = {}) {
+  let isShuttingDown = false;
   const server = http.createServer(async (req, res) => {
+    if (isShuttingDown) {
+      if (!res.headersSent && !res.writableEnded && !res.destroyed) {
+        res.statusCode = 503;
+        res.setHeader("connection", "close");
+        res.setHeader("content-type", "text/plain; charset=utf-8");
+        res.end("Service Unavailable");
+      }
+      return;
+    }
+
+    if (typeof res.once === "function") {
+      res.once("finish", () => {
+        if (isShuttingDown && typeof server.closeIdleConnections === "function") {
+          try {
+            server.closeIdleConnections();
+          } catch {}
+        }
+      });
+    }
+
     try {
       if (res.writableEnded || res.headersSent || res.destroyed) {
         return;
@@ -217,6 +253,86 @@ export async function startServer(port = PORT, host = process.env.HOST || undefi
       }
     }
   });
+
+  const shouldHandleSignals = options?.handleSignals !== false;
+  const exitOnShutdown = Boolean(options?.exitOnShutdown);
+  const shutdownTimeoutMs = resolveShutdownTimeoutMs(options?.shutdownTimeoutMs);
+
+  let shutdownPromise = null;
+  const gracefulShutdown = (signal = "SIGTERM") => {
+    if (shutdownPromise) return shutdownPromise;
+    isShuttingDown = true;
+    shutdownPromise = new Promise((resolve) => {
+      let finished = false;
+      let forceTimer = null;
+      const cleanupSignals = () => {
+        if (shouldHandleSignals && typeof process !== "undefined" && typeof process.off === "function") {
+          process.off("SIGTERM", onSigTerm);
+          process.off("SIGINT", onSigInt);
+        }
+      };
+      const finish = (exitCode = 0) => {
+        if (finished) return;
+        finished = true;
+        if (forceTimer) {
+          clearTimeout(forceTimer);
+          forceTimer = null;
+        }
+        cleanupSignals();
+        resolve();
+        if (exitOnShutdown && typeof process !== "undefined" && typeof process.exit === "function") {
+          process.exit(exitCode);
+        }
+      };
+
+      if (shutdownTimeoutMs > 0) {
+        forceTimer = setTimeout(() => {
+          console.warn(
+            \`⚠️ [Dinou Node Server] Graceful shutdown (\${signal}) exceeded \${shutdownTimeoutMs}ms; force-closing remaining connections.\`
+          );
+          try {
+            if (typeof server.closeAllConnections === "function") {
+              server.closeAllConnections();
+            }
+          } catch {}
+          finish(0);
+        }, shutdownTimeoutMs);
+        if (typeof forceTimer.unref === "function") {
+          forceTimer.unref();
+        }
+      }
+
+      try {
+        server.close(() => {
+          finish(0);
+        });
+        if (typeof server.closeIdleConnections === "function") {
+          server.closeIdleConnections();
+        }
+      } catch {
+        finish(0);
+      }
+    });
+    return shutdownPromise;
+  };
+
+  const onSigTerm = () => {
+    gracefulShutdown("SIGTERM");
+  };
+  const onSigInt = () => {
+    gracefulShutdown("SIGINT");
+  };
+  if (shouldHandleSignals && typeof process !== "undefined" && typeof process.on === "function") {
+    process.on("SIGTERM", onSigTerm);
+    process.on("SIGINT", onSigInt);
+    server.once("close", () => {
+      if (typeof process.off === "function") {
+        process.off("SIGTERM", onSigTerm);
+        process.off("SIGINT", onSigInt);
+      }
+    });
+  }
+  server.gracefulShutdown = gracefulShutdown;
 
   if (__bundledDinouConfig && Array.isArray(__bundledDinouConfig.plugins)) {
     await applyConfigureServerPlugins({
@@ -249,7 +365,7 @@ const isMain = Boolean(
 );
 
 if (isMain) {
-  startServer(PORT);
+  startServer(PORT, process.env.HOST || undefined, { exitOnShutdown: true });
 }
 
 `;

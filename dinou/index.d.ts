@@ -532,6 +532,14 @@ export interface NavigationOptions {
    * @default false
    */
   fresh?: boolean;
+
+  /**
+   * Controls whether forward navigation scrolls back to the top of the page.
+   * Set to `false` to preserve the current scroll position (useful for tabs,
+   * query-param filters, pagination, and modal routes).
+   * @default true
+   */
+  scroll?: boolean;
 }
 
 /**
@@ -1606,6 +1614,14 @@ export type LinkProps<
    * @default false
    */
   fresh?: boolean;
+
+  /**
+   * Controls whether forward navigation scrolls back to the top of the page.
+   * Set to `false` to preserve the current scroll position (useful for tabs,
+   * query-param filters, pagination, and modal routes).
+   * @default true
+   */
+  scroll?: boolean;
 } & LinkParamsPropsForFrom<NoInfer<TFrom>, NoInfer<THref>>;
 
 /**
@@ -1642,6 +1658,14 @@ export type ScopedLinkProps<
   to?: THref;
   prefetch?: boolean;
   fresh?: boolean;
+
+  /**
+   * Controls whether forward navigation scrolls back to the top of the page.
+   * Set to `false` to preserve the current scroll position (useful for tabs,
+   * query-param filters, pagination, and modal routes).
+   * @default true
+   */
+  scroll?: boolean;
 } & LinkParamsPropsForFrom<
   [NoInfer<TFrom>] extends [undefined] ? TDefaultFrom : NoInfer<TFrom>,
   NoInfer<THref>

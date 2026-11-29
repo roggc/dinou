@@ -161,12 +161,17 @@ export function DefaultDevError({ error }) {
 
 function isSlotNavigationAbortError(err) {
   if (!err) return false;
+  if (typeof err === "object" && err.isDinouNavError) return false;
   const name = typeof err === "object" ? String(err.name || "") : "";
   const msg = typeof err === "object" ? String(err.message || "") : String(err);
   return (
     name === "AbortError" ||
+    name === "ChunkLoadError" ||
     /^(?:Load failed|Failed to fetch|NetworkError|The operation was aborted|Error in input stream|Connection closed)/i.test(
       msg.trim()
+    ) ||
+    /(?:Loading (?:CSS )?chunk\s+\S+\s+failed|Importing a module script failed|error loading dynamically imported module|Failed to fetch dynamically imported module)/i.test(
+      msg
     ) ||
     /____(?:rsc_[a-z_]+|server_function)____.*due to access control checks/i.test(msg)
   );
@@ -186,7 +191,7 @@ function SlotErrorRenderer({ error, reset }) {
     return null;
   }, [error, isStaticExport, isAbort]);
 
-  if (isAbort && typeof window !== "undefined" && window.__DINOU_STATIC_EXPORT_UNLOADING__) {
+  if (isAbort) {
     return null;
   }
   if (!errorPromise) {
@@ -241,7 +246,16 @@ class SlotErrorBoundary extends Component {
   }
 
   componentDidCatch(error, errorInfo) {
-    if (typeof window !== "undefined" && window.__DINOU_STATIC_EXPORT_UNLOADING__) return;
+    if (
+      (typeof window !== "undefined" && window.__DINOU_STATIC_EXPORT_UNLOADING__) ||
+      isSlotNavigationAbortError(error)
+    ) {
+      return;
+    }
+    if (error && error.isDinouNavError) {
+      console.warn("[Dinou Router] Navigation failed:", error.message);
+      return;
+    }
     console.error("[Dinou] Page Error caught in Slot:", error, errorInfo);
   }
 
@@ -256,8 +270,64 @@ class SlotErrorBoundary extends Component {
 
   render() {
     if (this.state.hasError) {
-      if (typeof window !== "undefined" && window.__DINOU_STATIC_EXPORT_UNLOADING__) {
+      if (
+        (typeof window !== "undefined" && window.__DINOU_STATIC_EXPORT_UNLOADING__) ||
+        isSlotNavigationAbortError(this.state.error)
+      ) {
         return null;
+      }
+      if (this.state.error && this.state.error.isDinouNavError) {
+        const retryNav = () => {
+          if (typeof window !== "undefined" && typeof window.__DINOU_CLEAR_ERROR_CACHES__ === "function") {
+            window.__DINOU_CLEAR_ERROR_CACHES__();
+          }
+          this.setState({ hasError: false, error: null }, () => {
+            if (typeof window !== "undefined" && typeof window.__DINOU_ROUTER_REFRESH__ === "function") {
+              window.__DINOU_ROUTER_REFRESH__({ layout: false });
+            }
+          });
+        };
+        return createElement(
+          "div",
+          {
+            "data-dinou-nav-error": "true",
+            role: "alert",
+            style: {
+              fontFamily: "system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif",
+              padding: "24px",
+              maxWidth: "720px",
+              margin: "24px auto",
+              backgroundColor: "#fff7ed",
+              border: "1px solid #fdba74",
+              borderRadius: "10px",
+              color: "#9a3412",
+            },
+          },
+          createElement("h2", { style: { margin: "0 0 8px 0", fontSize: "1.125rem" } }, "Navigation Failed"),
+          createElement(
+            "p",
+            { style: { margin: "0 0 16px 0", fontSize: "0.9375rem" } },
+            this.state.error?.message || "Network error while loading route."
+          ),
+          createElement(
+            "button",
+            {
+              type: "button",
+              "data-dinou-nav-retry": "true",
+              onClick: retryNav,
+              style: {
+                padding: "8px 16px",
+                borderRadius: "6px",
+                border: "1px solid #ea580c",
+                background: "#ea580c",
+                color: "#ffffff",
+                cursor: "pointer",
+                fontWeight: 600,
+              },
+            },
+            "Retry"
+          )
+        );
       }
       const reset = () => {
         if (typeof window !== "undefined" && typeof window.__DINOU_CLEAR_ERROR_CACHES__ === "function") {

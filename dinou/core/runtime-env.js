@@ -18,43 +18,70 @@ export function isDotEnvFileName(name) {
 }
 
 /**
- * Safely URL-decodes up to two layers so percent-encoded probes such as
- * `/%2eenv`, `/.%65nv`, or `/%252eenv` cannot bypass the Anti-Bot Shield.
+ * Safely URL-decodes up to three layers so percent-encoded probes such as
+ * `/%2eenv`, `/.%65nv`, `/%252eenv`, or partial invalid-UTF8 probes like
+ * `/.env%00%FF` cannot bypass the Anti-Bot Shield.
  */
 function safeDecodePathnameCandidates(pathname) {
   if (!pathname || typeof pathname !== "string") return [];
   const candidates = new Set([pathname]);
   let current = pathname;
-  for (let i = 0; i < 2; i++) {
+  for (let i = 0; i < 3; i++) {
     try {
       const next = decodeURIComponent(current);
       if (next === current) break;
       candidates.add(next);
       current = next;
     } catch {
-      break;
+      const partial = current.replace(/%[0-9a-fA-F]{2}/g, (m) => {
+        try {
+          return decodeURIComponent(m);
+        } catch {
+          return m;
+        }
+      });
+      if (partial === current) break;
+      candidates.add(partial);
+      current = partial;
     }
   }
   return Array.from(candidates);
 }
 
-const BOT_DOT_ENV_SEGMENT_REGEX = /(?:^|\/)\.env(?:\.[a-z0-9_-]+)*(?:\/|$)/i;
-const BOT_TRAILING_ENV_EXT_REGEX = /\.env$/i;
+/**
+ * Returns true if a file basename or URL segment is a sensitive env file:
+ * `.env`, `.env.*`, `.env~`, `*.env`, or `*.env~` (case-insensitive, stripping
+ * null-byte / `;` parameter suffixes).
+ */
+export function isSensitiveEnvFileName(name) {
+  if (!name || typeof name !== "string") return false;
+  const clean = name.replace(/\\/g, "/").split("/").pop() || "";
+  const cleaned = clean.split("\0")[0].split(";")[0].trim().toLowerCase();
+  if (!cleaned) return false;
+  return (
+    cleaned === ".env" ||
+    cleaned === ".env~" ||
+    cleaned.startsWith(".env.") ||
+    cleaned.endsWith(".env") ||
+    cleaned.endsWith(".env~")
+  );
+}
 
 /**
  * Returns true when an incoming HTTP URL pathname probes `.env` or `.env.*` files
- * (including nested `/api/.env.local`, `/backup.env`, or URL-encoded `/%2eenv`),
+ * (including nested `/api/.env.local`, `/backup.env`, null-byte `/.env%00.png`,
+ * path-parameter `/.env;foo`, backslash `/sub%5c.env`, or URL-encoded `/%2eenv`),
  * without matching legitimate routes such as `/docs/env` or `/docs/env-vars`.
  */
 export function isBotEnvProbePath(pathname) {
   const candidates = safeDecodePathnameCandidates(pathname);
   for (const candidate of candidates) {
     const normalized = candidate.replace(/\\/g, "/");
-    if (
-      BOT_DOT_ENV_SEGMENT_REGEX.test(normalized) ||
-      BOT_TRAILING_ENV_EXT_REGEX.test(normalized)
-    ) {
-      return true;
+    const segments = normalized.split("/");
+    for (const segment of segments) {
+      if (isSensitiveEnvFileName(segment)) {
+        return true;
+      }
     }
   }
   return false;
@@ -258,6 +285,7 @@ export function createUnifiedEnv(platformEnv) {
 export default {
   DINOU_PUBLIC_PREFIX,
   isDotEnvFileName,
+  isSensitiveEnvFileName,
   isBotEnvProbePath,
   syncEdgeEnvToProcessEnv,
   createUnifiedEnv,

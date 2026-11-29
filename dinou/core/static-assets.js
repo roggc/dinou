@@ -1,6 +1,9 @@
 import fs from "node:fs";
 import path from "node:path";
-import { isDotEnvFileName } from "./runtime-env.js";
+import {
+  isBotEnvProbePath,
+  isSensitiveEnvFileName,
+} from "./runtime-env.js";
 
 export const STATIC_MIME_TYPES = Object.freeze({
   // Scripts, WASM & Source Maps
@@ -147,12 +150,12 @@ export function isInternalDinouAssetPath(relPosixPath) {
   if (
     baseLower === ".ds_store" ||
     baseLower === "thumbs.db" ||
-    isDotEnvFileName(baseLower)
+    isSensitiveEnvFileName(baseLower)
   ) {
     return true;
   }
 
-  if (segments.some((seg) => isDotEnvFileName(seg))) {
+  if (segments.some((seg) => isSensitiveEnvFileName(seg))) {
     return true;
   }
 
@@ -163,7 +166,7 @@ export function isInternalDinouAssetPath(relPosixPath) {
  * Safely URL-decodes and validates an incoming HTTP URL `pathname` for public static
  * asset lookup. Rejects malformed `%` encodings, null bytes, backslash separators,
  * `.` / `..` traversal segments, hidden dotfiles (except RFC 8615 `/.well-known/*`),
- * and internal Dinou engine artifacts.
+ * sensitive `.env` probes, and internal Dinou engine artifacts.
  *
  * @returns {string | null} Clean relative POSIX path (without leading `/`), or `null` if disallowed.
  */
@@ -173,7 +176,8 @@ export function normalizePublicRequestPath(pathname) {
     typeof pathname !== "string" ||
     !pathname.startsWith("/") ||
     pathname === "/" ||
-    pathname.includes("\0")
+    pathname.includes("\0") ||
+    isBotEnvProbePath(pathname)
   ) {
     return null;
   }
@@ -359,12 +363,12 @@ export function shouldExportDist3Entry(relPosixPath) {
   if (
     baseLower === ".ds_store" ||
     baseLower === "thumbs.db" ||
-    isDotEnvFileName(baseLower)
+    isSensitiveEnvFileName(baseLower)
   ) {
     return false;
   }
 
-  if (segments.some((seg) => isDotEnvFileName(seg))) {
+  if (segments.some((seg) => isSensitiveEnvFileName(seg))) {
     return false;
   }
 
@@ -386,6 +390,10 @@ export function shouldExportDist2File(relPosixPath) {
 
   const segments = clean.split("/").filter(Boolean);
   if (segments.length === 0) return false;
+
+  if (segments.length === 1 && segments[0].toLowerCase() === "404.html") {
+    return true;
+  }
 
   if (segments[0].toLowerCase() === "slots") {
     return false;
