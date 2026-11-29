@@ -11,9 +11,54 @@ try {
   swc = require("@swc/core");
 } catch (e) {}
 
+const VALID_EXPORT_IDENT_RE = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
+
+function extractCommonJsExports(code, exportsSet) {
+  if (typeof code !== "string") return;
+  if (!code.includes("exports")) return;
+
+  // module.exports = ...
+  if (/\bmodule\.exports\s*=/.test(code)) {
+    exportsSet.add("default");
+    // module.exports = { Foo, Bar: ... }
+    const objAssignRe = /\bmodule\.exports\s*=\s*\{([\s\S]*?)\}/g;
+    let om;
+    while ((om = objAssignRe.exec(code)) !== null) {
+      const body = om[1];
+      const propRe = /(?:^|,)\s*(?:["']([^"']+)["']|([A-Za-z_$][A-Za-z0-9_$]*))\s*(?::|,|$)/g;
+      let pm;
+      while ((pm = propRe.exec(body)) !== null) {
+        const key = pm[1] || pm[2];
+        if (key && key !== "__esModule" && VALID_EXPORT_IDENT_RE.test(key)) {
+          exportsSet.add(key);
+        }
+      }
+    }
+  }
+
+  // exports.Foo = ... or module.exports.Foo = ...
+  const propAssignRe = /\b(?:module\.)?exports\.([A-Za-z_$][A-Za-z0-9_$]*)\s*=/g;
+  let m;
+  while ((m = propAssignRe.exec(code)) !== null) {
+    const name = m[1];
+    if (name && name !== "__esModule" && VALID_EXPORT_IDENT_RE.test(name)) {
+      exportsSet.add(name);
+    }
+  }
+
+  // Object.defineProperty(exports | module.exports, "Foo", ...)
+  const defPropRe = /Object\.defineProperty\(\s*(?:module\.)?exports\s*,\s*["']([^"']+)["']/g;
+  while ((m = defPropRe.exec(code)) !== null) {
+    const name = m[1];
+    if (name && name !== "__esModule" && VALID_EXPORT_IDENT_RE.test(name)) {
+      exportsSet.add(name);
+    }
+  }
+}
+
 function parseExportsWithBabel(code) {
   const ast = parser.parse(code, {
-    sourceType: "module",
+    sourceType: "unambiguous",
     plugins: ["jsx", "typescript"],
   });
 
@@ -47,6 +92,10 @@ function parseExportsWithBabel(code) {
       }
     },
   });
+
+  if (exports.size === 0) {
+    extractCommonJsExports(code, exports);
+  }
 
   return [...exports];
 }
@@ -87,6 +136,9 @@ function parseExports(code) {
             }
           }
         }
+      }
+      if (exports.size === 0) {
+        extractCommonJsExports(code, exports);
       }
       return [...exports];
     } catch (e) {

@@ -848,7 +848,7 @@ var __webpack_chunk_load__ = function(chunkId) {
   const clientReferencesPlugin = {
     name: "dinou-client-references",
     setup(build) {
-      build.onLoad({ filter: /\.[jt]sx?$/ }, async (args) => {
+      build.onLoad({ filter: /\.[cm]?[jt]sx?$/ }, async (args) => {
         if (args.path.includes("node_modules")) {
           if (
             args.path.includes("react-server-dom") ||

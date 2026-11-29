@@ -154,6 +154,14 @@ function lookupVfs(vfs, p) {
   const s = String(p).split("\\").join("/");
   if (vfs[s]) return vfs[s];
 
+  const norm = normalizeKey(s).replace(/\/+$/, "");
+  const runtimeSrc = getRuntimeSrcRootNorm();
+  if (runtimeSrc && isPathCoveredByRoot(norm, runtimeSrc)) {
+    const rel = norm.slice(runtimeSrc.length);
+    const canonical = "/src" + rel;
+    return vfs[canonical] || vfs[canonical.slice(1)] || null;
+  }
+
   if (s.length > 2 && s[1] === ":") {
     const noDrive = s.slice(2);
     if (vfs[noDrive]) return vfs[noDrive];

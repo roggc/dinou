@@ -4,6 +4,7 @@ if (!process.env.NODE_ENV) {
 }
 
 import esbuild from "esbuild";
+import fsSync from "node:fs";
 import fs from "node:fs/promises";
 import getConfigEsbuild from "./helpers-esbuild/get-config-esbuild.js";
 import getEsbuildEntries from "./helpers-esbuild/get-esbuild-entries.js";
@@ -130,10 +131,12 @@ export async function startEsbuildDev(options = {}) {
 
     await syncAllSwcFiles(path.resolve(process.cwd(), "src"), process.cwd());
 
-    const componentEntryPoints = [...esbuildEntries].reduce(
-      (acc, dCE) => ({ ...acc, [dCE.outfileName]: getMirrorPath(dCE.absPath, process.cwd()) }),
-      {}
-    );
+    const componentEntryPoints = [...esbuildEntries].reduce((acc, dCE) => {
+      const mirrorPath = getMirrorPath(dCE.absPath, process.cwd());
+      const resolvedEntry =
+        mirrorPath && fsSync.existsSync(mirrorPath) ? mirrorPath : dCE.absPath;
+      return { ...acc, [dCE.outfileName]: resolvedEntry };
+    }, {});
 
     clientComponentsPaths = Object.values(componentEntryPoints);
 

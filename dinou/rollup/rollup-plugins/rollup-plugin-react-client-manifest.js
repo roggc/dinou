@@ -20,6 +20,7 @@ import { isTailwindStylesheetSource } from "../../core/postcss-pipeline.js";
 import { useClientRegex, useServerRegex } from "../../constants.js";
 import { hasServerFunctions } from "../../core/transform-server-functions.js";
 import parseExports from "../../core/parse-exports.js";
+import { scanProjectDependenciesForClientComponentsAsync } from "../../core/scan-dependency-components.js";
 import { isUnderscoreEscapedSrcPath } from "../../core/resolve-contextual-dinou.js";
 
 const require = createRequire(import.meta.url);
@@ -136,7 +137,7 @@ function getStableChunkName(absPath) {
   }
   const rel = path.relative(process.cwd(), absPath).replace(/\\/g, "/");
   const clean = rel
-    .replace(/\.[jt]sx?$/, "")
+    .replace(/\.[cm]?[jt]sx?$/, "")
     .replace(/^src\//, "")
     .replace(/[^a-zA-Z0-9_-]/g, "_");
   return clean || path.basename(absPath, path.extname(absPath));
@@ -483,7 +484,13 @@ function setManifestEntry(fileUrl, expName, entry) {
         // Case 3: input: { main: "src/index.js", other: "src/other.js" }
         entryPoints = Object.values(inputOption);
       }
-      const uniqueFiles = new Set([...srcFiles, ...entryPoints]);
+      const dependencyClientFiles = new Set();
+      await scanProjectDependenciesForClientComponentsAsync(
+        projectRoot,
+        dependencyClientFiles,
+        useClientRegex
+      );
+      const uniqueFiles = new Set([...srcFiles, ...entryPoints, ...dependencyClientFiles]);
       const emittedChunks = new Set();
       const emittedAssets = new Set();
       const sharedAstCache = new Map();
@@ -710,8 +717,7 @@ function setManifestEntry(fileUrl, expName, entry) {
           const absModulePath = path.resolve(chunk.facadeModuleId);
           if (
             !absModulePath.includes("\0") &&
-            !absModulePath.startsWith("commonjsHelpers") &&
-            (!absModulePath.includes("node_modules") || absModulePath.includes("dinou"))
+            !absModulePath.startsWith("commonjsHelpers")
           ) {
             const normPath = getNormFsPath(absModulePath);
             if (clientModules.has(normPath)) {
@@ -744,8 +750,7 @@ function setManifestEntry(fileUrl, expName, entry) {
         for (const modulePath of Object.keys(chunk.modules)) {
           if (
             modulePath.includes("\0") ||
-            modulePath.startsWith("commonjsHelpers") ||
-            (modulePath.includes("node_modules") && !modulePath.includes("dinou"))
+            modulePath.startsWith("commonjsHelpers")
           ) {
             continue;
           }
