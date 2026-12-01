@@ -6,10 +6,14 @@ import { Readable } from "node:stream";
 
 /**
  * Converts a Node.js IncomingMessage / Express Request into a standard Web Request.
- * @param {import('express').Request | import('http').IncomingMessage} req 
+ * When `res` (ServerResponse) is provided, wires `request.signal` to abort cleanly
+ * on premature client disconnect (SSE / long-lived streams / cancelled fetches)
+ * without leaking listeners across HTTP/1.1 keep-alive connections.
+ * @param {import('express').Request | import('http').IncomingMessage} req
+ * @param {import('express').Response | import('http').ServerResponse} [res]
  * @returns {Request}
  */
-function nodeToWebRequest(req) {
+function nodeToWebRequest(req, res) {
   const protocol = req.headers["x-forwarded-proto"] || (req.socket?.encrypted ? "https" : "http");
   const host = req.headers["x-forwarded-host"] || req.headers.host || "localhost";
   const url = new URL(req.originalUrl || req.url || "/", `${protocol}://${host}`).href;
@@ -44,10 +48,57 @@ function nodeToWebRequest(req) {
     }
   }
 
+  let abortController = null;
+  const hasAbortSources = Boolean(
+    (req && typeof req.once === "function") ||
+      (res && typeof res.once === "function")
+  );
+  if (hasAbortSources && typeof AbortController === "function") {
+    abortController = new AbortController();
+    const removeListenerSafe = (emitter, event, fn) => {
+      if (!emitter) return;
+      if (typeof emitter.off === "function") {
+        emitter.off(event, fn);
+      } else if (typeof emitter.removeListener === "function") {
+        emitter.removeListener(event, fn);
+      }
+    };
+    const cleanup = () => {
+      removeListenerSafe(req, "aborted", onAbort);
+      removeListenerSafe(res, "close", onResClose);
+      removeListenerSafe(res, "finish", cleanup);
+    };
+    const onAbort = () => {
+      cleanup();
+      if (!abortController.signal.aborted) {
+        abortController.abort();
+      }
+    };
+    const onResClose = () => {
+      const abortedPrematurely = Boolean(res && !res.writableEnded);
+      cleanup();
+      if (abortedPrematurely && !abortController.signal.aborted) {
+        abortController.abort();
+      }
+    };
+    if (req?.aborted || (res && res.destroyed && !res.writableEnded)) {
+      abortController.abort();
+    } else {
+      if (req && typeof req.once === "function") {
+        req.once("aborted", onAbort);
+      }
+      if (res && typeof res.once === "function") {
+        res.once("close", onResClose);
+        res.once("finish", cleanup);
+      }
+    }
+  }
+
   const init = {
     method,
     headers,
     body: isBodyAllowed ? body : null,
+    ...(abortController ? { signal: abortController.signal } : {}),
   };
 
   // Node.js fetch / undici requires duplex: 'half' when streaming request bodies
@@ -145,7 +196,24 @@ async function sendWebResponseToNode(webResponse, res) {
     }
   }
 
-  const reqMethod = String(res?.req?.method || "").toUpperCase();
+  const incomingReq = res?.req;
+  const reqMethod = String(incomingReq?.method || "").toUpperCase();
+  const reqHasUnreadBody = Boolean(
+    incomingReq &&
+      reqMethod !== "GET" &&
+      reqMethod !== "HEAD" &&
+      !incomingReq.complete &&
+      (incomingReq.headers?.["transfer-encoding"] ||
+        Number(incomingReq.headers?.["content-length"] || 0) > 0)
+  );
+  if (reqHasUnreadBody || webResponse.status === 413) {
+    // RFC 9112 §9.6: when responding before consuming the full request body
+    // (e.g. 413 Payload Too Large or early 403 CSRF rejection), close the
+    // HTTP/1.1 connection so pooled keep-alive clients/proxies never reuse a
+    // socket with unread body bytes still queued on the wire.
+    res.setHeader("Connection", "close");
+  }
+
   if (!webResponse.body || reqMethod === "HEAD") {
     if (webResponse.body && typeof webResponse.body.cancel === "function") {
       try {

@@ -966,6 +966,7 @@ async function streamDynamicHoles(
                     const skelHtmlStream = await platformContext.renderHtmlStream(skelRscStream, {
                       bootstrapModules: [],
                       importMapHtml: "",
+                      waitForAll: true,
                     });
                     if (isAborted()) return;
                     const rawSkelHtml = await new Response(skelHtmlStream).text();
@@ -981,7 +982,9 @@ async function streamDynamicHoles(
               if (!renderedViaSkeleton) {
                 const rscStream = renderRSCStream(resolvedChildren, clientManifest, { runtime: "edge" });
                 const htmlStream = await platformContext.renderHtmlStream(rscStream, {
-                  bootstrapModules: [], importMapHtml: "",
+                  bootstrapModules: [],
+                  importMapHtml: "",
+                  waitForAll: true,
                 });
                 if (isAborted()) return;
                 const rawHoleHtml = await new Response(htmlStream).text();
@@ -1024,6 +1027,7 @@ async function streamDynamicHoles(
                 const errHtmlStream = await platformContext.renderHtmlStream(errRscStream, {
                   bootstrapModules: [],
                   importMapHtml: "",
+                  waitForAll: true,
                 });
                 errHtml = await new Response(errHtmlStream).text();
               } catch (_) {}

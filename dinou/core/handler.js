@@ -33,6 +33,7 @@ import {
   requestStorage,
   setCurrentContext,
   copyCustomContextProperties,
+  hasCustomContextProperties,
 } from "./request-context.js";
 import {
   createUnifiedEnv,
@@ -49,6 +50,10 @@ import {
 } from "./manifest-provider.js";
 import { pipeRSC, renderRSCStream, isEdgeRuntime } from "./rsc-renderer.js";
 import { decodeServerFunctionArgs } from "./server-function-codec.js";
+import {
+  resolveCspNonce,
+  applyCspNonceToHtmlResponse,
+} from "./csp-nonce.js";
 import {
   getStorageAdapter,
   setStorageAdapter,
@@ -255,6 +260,11 @@ async function readRequestBodyWithLimit(request, maxBytes) {
       if (value) {
         total += value.byteLength;
         if (total > maxBytes) {
+          // Do not call `reader.cancel()` here: on Node.js 24 bundled undici,
+          // cancelling a FormData-backed Request.body mid-stream triggers an
+          // uncaught `ERR_INVALID_STATE: ReadableStream is already closed` in
+          // undici's background pull(). Connection teardown is handled cleanly
+          // via `Connection: close` on 413 responses and in `http-adapter.js`.
           const err = new Error("Payload Too Large");
           err.$$dinouPayloadTooLarge = true;
           throw err;
@@ -330,10 +340,25 @@ function formatRscDoneScript(kind) {
   return `<script>self.${doneName}=true;if(self.${closeFn})self.${closeFn}();</script>`;
 }
 
-function injectInlineRscIntoHtmlString(fullHtml, layoutRscText, pageRscText, hasLayout) {
+function injectInlineRscIntoHtmlString(fullHtml, layoutRscText, pageRscText, hasLayout, cacheMeta = null) {
   if (!fullHtml || !pageRscText || (hasLayout && !layoutRscText)) return fullHtml;
+  let cacheMetaScript = "";
+  if (cacheMeta && typeof cacheMeta === "object") {
+    if (cacheMeta.pageCacheMode) {
+      cacheMetaScript += `window.__DINOU_PAGE_CACHE_MODE__=${JSON.stringify(cacheMeta.pageCacheMode)};`;
+    }
+    if (cacheMeta.layoutCacheMode) {
+      cacheMetaScript += `window.__DINOU_LAYOUT_CACHE_MODE__=${JSON.stringify(cacheMeta.layoutCacheMode)};`;
+    }
+    if (cacheMeta.pageRevalidate !== undefined) {
+      cacheMetaScript += `window.__DINOU_PAGE_REVALIDATE__=${cacheMeta.pageRevalidate === null ? "null" : Number(cacheMeta.pageRevalidate)};`;
+    }
+    if (cacheMeta.layoutRevalidate !== undefined) {
+      cacheMetaScript += `window.__DINOU_LAYOUT_REVALIDATE__=${cacheMeta.layoutRevalidate === null ? "null" : Number(cacheMeta.layoutRevalidate)};`;
+    }
+  }
   let inlineScripts =
-    "<script>window.__DINOU_INLINE_RSC__=true;window.__DINOU_RSC_P__=window.__DINOU_RSC_P__||[];window.__DINOU_RSC_L__=window.__DINOU_RSC_L__||[];</script>";
+    `<script>window.__DINOU_INLINE_RSC__=true;${cacheMetaScript}window.__DINOU_RSC_P__=window.__DINOU_RSC_P__||[];window.__DINOU_RSC_L__=window.__DINOU_RSC_L__||[];</script>`;
   if (hasLayout && layoutRscText) {
     inlineScripts += formatRscPushScript("L", layoutRscText) + formatRscDoneScript("L");
   }
@@ -2250,11 +2275,21 @@ async function resolveAndLoadServerFunction(id) {
  * @returns {Promise<Response>}
  */
 async function handleRequest(request, platformContext = {}) {
-  const response = await handleRequestInner(request, platformContext);
-  return finalizeHeadResponse(request, response);
+  const cspNonceHolder = { rootContext: null };
+  const response = await handleRequestInner(request, platformContext, cspNonceHolder);
+  const finalized = finalizeHeadResponse(request, response);
+  if (platformContext?.isSSG) {
+    return finalized;
+  }
+  const effectiveNonce = resolveCspNonce({
+    request,
+    rootContext: cspNonceHolder.rootContext,
+    response: finalized,
+  });
+  return applyCspNonceToHtmlResponse(finalized, effectiveNonce);
 }
 
-async function handleRequestInner(request, platformContext = {}) {
+async function handleRequestInner(request, platformContext = {}, cspNonceHolder = null) {
   const isHeadRequest = String(request?.method || "").toUpperCase() === "HEAD";
   if (typeof globalThis !== "undefined") {
     if (platformContext?.renderHtmlStream) {
@@ -2342,6 +2377,9 @@ async function handleRequestInner(request, platformContext = {}) {
   const cfg = await getDinouConfig();
   const bridge = new WebResponseBridge(platformContext);
   const rootContext = createRequestContext(simReq, bridge, platformContext);
+  if (cspNonceHolder) {
+    cspNonceHolder.rootContext = rootContext;
+  }
 
   return await requestStorage.run(rootContext, async () => {
   // 4. Plugin onRequest Hook (Universal Middlewares & Webhooks; skipped during build-time SSG)
@@ -2368,6 +2406,15 @@ async function handleRequestInner(request, platformContext = {}) {
           return new Response("Internal Server Error", { status: 500 });
         }
       }
+    }
+  }
+
+  // Resolve per-request CSP nonce (from rootContext.cspNonce, CSP response header, or x-nonce)
+  // so Server Components & PPR holes can read `getContext().cspNonce` during rendering.
+  if (!platformContext?.isSSG) {
+    const initialCspNonce = resolveCspNonce({ request, rootContext, bridge });
+    if (initialCspNonce) {
+      rootContext.cspNonce = initialCspNonce;
     }
   }
 
@@ -2404,15 +2451,26 @@ async function handleRequestInner(request, platformContext = {}) {
         boundedBytes = await readRequestBodyWithLimit(request, maxBodyBytes);
       } catch (limitErr) {
         if (limitErr && limitErr.$$dinouPayloadTooLarge) {
-          return Response.json({ error: "Payload Too Large" }, { status: 413 });
+          return Response.json(
+            { error: "Payload Too Large" },
+            { status: 413, headers: { Connection: "close" } }
+          );
         }
         throw limitErr;
       }
 
       if (isMultipart) {
-        const formData = await new Response(boundedBytes, {
-          headers: { "content-type": contentType },
-        }).formData();
+        let formData;
+        try {
+          formData = await new Response(boundedBytes, {
+            headers: { "content-type": contentType },
+          }).formData();
+        } catch (parseErr) {
+          return Response.json(
+            { error: "Invalid multipart form data" },
+            { status: 400 }
+          );
+        }
         id = formData.get("__dinou_func_id");
         const extraArgs = formData.get("__dinou_args");
         const formDataIndex = formData.get("__dinou_formData_index");
@@ -2451,10 +2509,14 @@ async function handleRequestInner(request, platformContext = {}) {
           return Response.json({ error: "Invalid JSON body" }, { status: 400 });
         }
         id = bodyJson?.id;
-        args =
-          bodyJson?.__dinou_codec === 1 && Array.isArray(bodyJson?.args)
-            ? decodeServerFunctionArgs(bodyJson.args)
-            : bodyJson?.args;
+        try {
+          args =
+            bodyJson?.__dinou_codec === 1 && Array.isArray(bodyJson?.args)
+              ? decodeServerFunctionArgs(bodyJson.args)
+              : bodyJson?.args;
+        } catch (decodeErr) {
+          return Response.json({ error: "Invalid request arguments" }, { status: 400 });
+        }
       }
 
       if (typeof id !== "string" || !Array.isArray(args)) {
@@ -2574,14 +2636,22 @@ async function handleRequestInner(request, platformContext = {}) {
           boundedFormBytes = await readRequestBodyWithLimit(request, maxFormBytes);
         } catch (limitErr) {
           if (limitErr && limitErr.$$dinouPayloadTooLarge) {
-            return Response.json({ error: "Payload Too Large" }, { status: 413 });
+            return Response.json(
+              { error: "Payload Too Large" },
+              { status: 413, headers: { Connection: "close" } }
+            );
           }
           throw limitErr;
         }
 
-        const parsedFormData = await new Response(boundedFormBytes, {
-          headers: { "content-type": headersObj["content-type"] || progContentType },
-        }).formData();
+        let parsedFormData;
+        try {
+          parsedFormData = await new Response(boundedFormBytes, {
+            headers: { "content-type": headersObj["content-type"] || progContentType },
+          }).formData();
+        } catch (parseErr) {
+          return Response.json({ error: "Invalid form data" }, { status: 400 });
+        }
 
         const extracted = extractReactProgressiveFormAction(parsedFormData);
         if (extracted) {
@@ -2680,7 +2750,10 @@ async function handleRequestInner(request, platformContext = {}) {
         body = JSON.parse(new TextDecoder().decode(errBodyBytes));
       } catch (e) {
         if (e && e.$$dinouPayloadTooLarge) {
-          return Response.json({ error: "Payload Too Large" }, { status: 413 });
+          return Response.json(
+            { error: "Payload Too Large" },
+            { status: 413, headers: { Connection: "close" } }
+          );
         }
       }
 
@@ -2925,6 +2998,31 @@ async function handleRequestInner(request, platformContext = {}) {
         isPathBlocked = pageConfig.isPathBlocked;
       }
     });
+
+    const resolvedRscRevalidate = (() => {
+      if (isLayoutReq) {
+        let minReval = null;
+        if (perimeterLayoutChain.length > 0) {
+          for (const entry of perimeterLayoutChain) {
+            const r = entry?._layoutConfig?.revalidate;
+            if (typeof r === "number" && r >= 1) {
+              minReval = minReval === null ? r : Math.min(minReval, r);
+            }
+          }
+        } else if (typeof layoutConfig?.revalidate === "number" && layoutConfig.revalidate >= 1) {
+          minReval = layoutConfig.revalidate;
+        }
+        return minReval;
+      }
+      const r = pageConfig?.revalidate;
+      return typeof r === "number" && r >= 1 ? r : null;
+    })();
+    const setStaticCacheModeHeaders = () => {
+      bridge.setHeader("X-Dinou-Cache-Mode", "static");
+      if (resolvedRscRevalidate !== null) {
+        bridge.setHeader("X-Dinou-Revalidate", String(resolvedRscRevalidate));
+      }
+    };
 
     if (isPathBlocked) {
       // Causal _old hydration protection: if an in-flight tab received 200 HTML at buildId=T1
@@ -3552,7 +3650,7 @@ async function handleRequestInner(request, platformContext = {}) {
               const contentStr = typeof cached.content === "string" ? cached.content : "";
               if (!contentStr.trimStart().startsWith("<")) {
                 bridge.setHeader("Content-Type", "text/x-component");
-                bridge.setHeader("X-Dinou-Cache-Mode", "static");
+                setStaticCacheModeHeaders();
                 if (!bridge.headers.has("Cache-Control")) {
   bridge.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
 }
@@ -3597,7 +3695,7 @@ async function handleRequestInner(request, platformContext = {}) {
                   await storage.set(rscKey, rscContent);
                 } catch (e) {}
                 bridge.setHeader("Content-Type", "text/x-component");
-                bridge.setHeader("X-Dinou-Cache-Mode", "static");
+                setStaticCacheModeHeaders();
                 if (!bridge.headers.has("Cache-Control")) {
   bridge.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
 }
@@ -3617,7 +3715,7 @@ async function handleRequestInner(request, platformContext = {}) {
             !dist2Rsc.content.trimStart().startsWith("<")
           ) {
             bridge.setHeader("Content-Type", "text/x-component");
-            bridge.setHeader("X-Dinou-Cache-Mode", "static");
+            setStaticCacheModeHeaders();
             if (!bridge.headers.has("Cache-Control")) {
   bridge.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
 }
@@ -3651,7 +3749,7 @@ async function handleRequestInner(request, platformContext = {}) {
             const buffer = readFileSync(payloadPath);
             if (buffer && buffer.length > 0) {
               bridge.setHeader("Content-Type", "application/octet-stream");
-              bridge.setHeader("X-Dinou-Cache-Mode", "static");
+              setStaticCacheModeHeaders();
               if (!bridge.headers.has("Cache-Control")) {
                 bridge.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
               }
@@ -4039,6 +4137,12 @@ async function handleRequestInner(request, platformContext = {}) {
             try {
               const activeChain = perimeterLayoutChain;
               if (activeChain.length > 0) {
+                const numericCausalBuildId =
+                  !internalRefreshVersion && internalBuildId ? Number(internalBuildId) : NaN;
+                const causalBuildId =
+                  Number.isFinite(numericCausalBuildId) && numericCausalBuildId > 0
+                    ? numericCausalBuildId
+                    : null;
                 await hydrateActiveChainPpr(activeChain, reqSegments, queryObj, srcFolder, {
                   ignoreNoLayout: true,
                   exactLayoutKey: true,
@@ -4064,7 +4168,14 @@ async function handleRequestInner(request, platformContext = {}) {
                         platformContext,
                         request.url
                       );
-                  if (lCfg.isDynamic || lMeta?.dynamic || !lMeta) {
+                  const isLevelCausalOldDynamic = Boolean(
+                    lMeta?.dynamic &&
+                      !lCfg.isDynamic &&
+                      (isOld ||
+                        (causalBuildId !== null &&
+                          Number(lMeta.generatedAt || 0) > causalBuildId))
+                  );
+                  if (lCfg.isDynamic || (lMeta?.dynamic && !isLevelCausalOldDynamic) || !lMeta) {
                     const single = await renderSingleLayoutLevel(entry, {
                       reqSegments,
                       queryObj,
@@ -4087,6 +4198,8 @@ async function handleRequestInner(request, platformContext = {}) {
                       reqSegments,
                       queryObj,
                       isDevelopment,
+                      causalBuildId,
+                      useOldOwn: isOld,
                     });
                     if (context._hasRedirected) break;
                     if (spliced && spliced.ownTree) {
@@ -4103,6 +4216,8 @@ async function handleRequestInner(request, platformContext = {}) {
                       platformContext,
                       reqUrl: request.url,
                       currentPath: reqPath,
+                      causalBuildId,
+                      useOldOwn: isOld,
                     }
                   );
                   if (composed && composed.layoutOnlyTree) {
@@ -4129,6 +4244,12 @@ async function handleRequestInner(request, platformContext = {}) {
               const storage = getStorageAdapter();
               const activeChain = perimeterLayoutChain;
               if (activeChain.length > 0) {
+                const numericCausalBuildId =
+                  !internalRefreshVersion && internalBuildId ? Number(internalBuildId) : NaN;
+                const causalBuildId =
+                  Number.isFinite(numericCausalBuildId) && numericCausalBuildId > 0
+                    ? numericCausalBuildId
+                    : null;
                 await hydrateActiveChainPpr(activeChain, reqSegments, queryObj, srcFolder, {
                   ignoreNoLayout: true,
                   exactLayoutKey: true,
@@ -4156,7 +4277,14 @@ async function handleRequestInner(request, platformContext = {}) {
                         platformContext,
                         request.url
                       );
-                  if (lCfg.isDynamic || lMeta?.dynamic) {
+                  const isLevelCausalOldDynamic = Boolean(
+                    lMeta?.dynamic &&
+                      !lCfg.isDynamic &&
+                      (isOld ||
+                        (causalBuildId !== null &&
+                          Number(lMeta.generatedAt || 0) > causalBuildId))
+                  );
+                  if (lCfg.isDynamic || (lMeta?.dynamic && !isLevelCausalOldDynamic)) {
                     try {
                       const single = await renderSingleLayoutLevel(entry, {
                         reqSegments,
@@ -4190,33 +4318,16 @@ async function handleRequestInner(request, platformContext = {}) {
                         ...(Array.isArray(lMeta.slotTags) ? lMeta.slotTags : []),
                       ])
                     );
-                    if (
-                      typeof lReval === "number" &&
-                      lReval >= 1 &&
-                      ownGen > 0 &&
-                      Date.now() > ownGen + lReval * 1000
-                    ) {
-                      const { revalidateLayout } = await import("./cache-revalidate.js");
-                      await revalidateLayout(entry.layoutRoutePath, {
-                        onlyIfExpired: true,
-                      });
-                      lMeta =
-                        (await readMetaFromStorage(
-                          storage,
-                          lMetaKey,
-                          lRscKey,
-                          platformContext,
-                          request.url
-                        )) || lMeta;
-                    } else if (lSlotTags.length > 0) {
-                      const lSlotFresh = await inspectSlotsFreshness(
-                        lSlotTags,
-                        lMeta.generatedAt || 0
-                      );
-                      if (lSlotFresh.hasNewer) {
+                    if (!causalBuildId && !isOld) {
+                      if (
+                        typeof lReval === "number" &&
+                        lReval >= 1 &&
+                        ownGen > 0 &&
+                        Date.now() > ownGen + lReval * 1000
+                      ) {
                         const { revalidateLayout } = await import("./cache-revalidate.js");
                         await revalidateLayout(entry.layoutRoutePath, {
-                          onlyRefreshSlots: true,
+                          onlyIfExpired: true,
                         });
                         lMeta =
                           (await readMetaFromStorage(
@@ -4226,30 +4337,49 @@ async function handleRequestInner(request, platformContext = {}) {
                             platformContext,
                             request.url
                           )) || lMeta;
-                      } else if (lSlotFresh.hasExpired) {
-                        const layoutSlotRevalKey = `layout-slot:${entry.layoutRoutePath}`;
-                        const lSlotPromise = (async () => {
-                          if (regenerating.has(layoutSlotRevalKey)) return;
-                          regenerating.add(layoutSlotRevalKey);
-                          try {
-                            const { revalidateLayout } = await import("./cache-revalidate.js");
-                            await revalidateLayout(entry.layoutRoutePath, {
-                              onlyRefreshSlots: true,
-                            });
-                          } catch (err) {
-                            console.error(
-                              `❌ [Slot ISR] Error refreshing layout slots for ${entry.layoutRoutePath}:`,
-                              err
-                            );
-                          } finally {
-                            regenerating.delete(layoutSlotRevalKey);
+                      } else if (lSlotTags.length > 0) {
+                        const lSlotFresh = await inspectSlotsFreshness(
+                          lSlotTags,
+                          lMeta.generatedAt || 0
+                        );
+                        if (lSlotFresh.hasNewer) {
+                          const { revalidateLayout } = await import("./cache-revalidate.js");
+                          await revalidateLayout(entry.layoutRoutePath, {
+                            onlyRefreshSlots: true,
+                          });
+                          lMeta =
+                            (await readMetaFromStorage(
+                              storage,
+                              lMetaKey,
+                              lRscKey,
+                              platformContext,
+                              request.url
+                            )) || lMeta;
+                        } else if (lSlotFresh.hasExpired) {
+                          const layoutSlotRevalKey = `layout-slot:${entry.layoutRoutePath}`;
+                          const lSlotPromise = (async () => {
+                            if (regenerating.has(layoutSlotRevalKey)) return;
+                            regenerating.add(layoutSlotRevalKey);
+                            try {
+                              const { revalidateLayout } = await import("./cache-revalidate.js");
+                              await revalidateLayout(entry.layoutRoutePath, {
+                                onlyRefreshSlots: true,
+                              });
+                            } catch (err) {
+                              console.error(
+                                `❌ [Slot ISR] Error refreshing layout slots for ${entry.layoutRoutePath}:`,
+                                err
+                              );
+                            } finally {
+                              regenerating.delete(layoutSlotRevalKey);
+                            }
+                          })();
+                          if (
+                            platformContext?.ctx &&
+                            typeof platformContext.ctx.waitUntil === "function"
+                          ) {
+                            platformContext.ctx.waitUntil(lSlotPromise);
                           }
-                        })();
-                        if (
-                          platformContext?.ctx &&
-                          typeof platformContext.ctx.waitUntil === "function"
-                        ) {
-                          platformContext.ctx.waitUntil(lSlotPromise);
                         }
                       }
                     }
@@ -4265,6 +4395,8 @@ async function handleRequestInner(request, platformContext = {}) {
                         reqSegments,
                         queryObj,
                         isDevelopment,
+                        causalBuildId,
+                        useOldOwn: isOld,
                       });
                       if (context._hasRedirected) break;
                       if (spliced && spliced.ownTree) {
@@ -4313,7 +4445,7 @@ async function handleRequestInner(request, platformContext = {}) {
                       bridge.setHeader("x-dinou-has-error", "true");
                     }
                   }
-                } else if (!context._hasRedirected && overrides.size > 0) {
+                } else if (!context._hasRedirected && (overrides.size > 0 || causalBuildId !== null || isOld)) {
                   const composed = await composeLayoutChainFromOwnFragments(
                     activeChain,
                     storage,
@@ -4322,6 +4454,8 @@ async function handleRequestInner(request, platformContext = {}) {
                       platformContext,
                       reqUrl: request.url,
                       currentPath: reqPath,
+                      causalBuildId,
+                      useOldOwn: isOld,
                     }
                   );
                   if (composed && composed.layoutOnlyTree) {
@@ -4351,6 +4485,9 @@ async function handleRequestInner(request, platformContext = {}) {
             ? "dynamic"
             : "static";
           bridge.setHeader("X-Dinou-Cache-Mode", rscCacheMode);
+          if (rscCacheMode === "static" && resolvedRscRevalidate !== null) {
+            bridge.setHeader("X-Dinou-Revalidate", String(resolvedRscRevalidate));
+          }
         }
         if (!bridge.headers.has("Cache-Control")) {
   bridge.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
@@ -4430,6 +4567,7 @@ async function handleRequestInner(request, platformContext = {}) {
   let hasDynamicLayoutConfig = false;
   let combinedTags = [];
   let combinedRevalidate = undefined;
+  let layoutMinRevalidate = null;
 
   // 1. Evaluate ancestor layouts root-to-child FIRST so a parent layout perimeter guard
   // (`validateParams` returning false or `allowISG: false`) halts before child layouts/pages run.
@@ -4476,6 +4614,12 @@ async function handleRequestInner(request, platformContext = {}) {
             combinedRevalidate = Math.min(combinedRevalidate, layoutConfig.revalidate);
           } else {
             combinedRevalidate = layoutConfig.revalidate;
+          }
+          if (layoutConfig.revalidate >= 1) {
+            layoutMinRevalidate =
+              layoutMinRevalidate === null
+                ? layoutConfig.revalidate
+                : Math.min(layoutMinRevalidate, layoutConfig.revalidate);
           }
         }
 
@@ -4798,6 +4942,7 @@ async function handleRequestInner(request, platformContext = {}) {
           for (const lKey of newlyPopulatedLayoutKeys) {
             for (const suffix of [
               "shell.layout.own.json",
+              "shell.layout.own._old.json",
               "shell.layout.json",
               "shell.layout._old.json",
               "layout.rsc",
@@ -5538,20 +5683,24 @@ async function handleRequestInner(request, platformContext = {}) {
     const isCfWorkers =
       typeof navigator !== "undefined" &&
       navigator.userAgent === "Cloudflare-Workers";
+    const hasCustomPluginContext = hasCustomContextProperties(rootContext);
     const canUseInFlight =
       !isDevelopment &&
       !isHeadRequest &&
       !isCfWorkers &&
       !hasCookies &&
       !hasPluginMutation &&
+      !hasCustomPluginContext &&
       !isDynamicConfig &&
+      !hasDynamicLayoutConfig &&
+      !hasStaticDynamicConfig &&
+      !dynamicState.value &&
+      !isPprConfig &&
       !isPathBlocked &&
       allowISGValue !== false &&
       Object.keys(queryObj).length === 0;
     const inFlightKey = canUseInFlight ? (simReq.url || reqPath) : null;
-    let isgPromise = inFlightKey ? inFlightGenerations.get(inFlightKey) : null;
-    if (!isgPromise) {
-      isgPromise = (async () => {
+    const runEdgeIsgRender = async () => {
         if (!platformContext?.isSSG || process.env.DINOU_DEBUG) {
           console.log(`[Edge ISG] Processing page for ${reqPath}...`);
         }
@@ -6366,16 +6515,18 @@ async function handleRequestInner(request, platformContext = {}) {
         };
 
         const ssgPprUnwrappedBailout = Boolean(platformContext?.isSSG && isPprConfig && dynamicState.value);
-        const shouldCacheISG =
-          (!isDevelopment &&
-            !isHeadRequest &&
+        const isRouteStaticEligible = Boolean(
+          !isHeadRequest &&
             genMeta.status === 200 &&
             !isNotFound.value &&
             !isPathBlocked &&
             !dynamicState.value &&
             !(hasMetadataDynamicTombstone && isPprConfig) &&
             allowISGValue !== false &&
-            Object.keys(queryObj).length === 0) ||
+            Object.keys(queryObj).length === 0
+        );
+        const shouldCacheISG =
+          (!isDevelopment && isRouteStaticEligible) ||
           (platformContext.isSSG === true &&
             !ssgPprUnwrappedBailout &&
             !isNotFound.value &&
@@ -6444,16 +6595,40 @@ async function handleRequestInner(request, platformContext = {}) {
             }
           }
           if (canUseInlineRsc) {
-            const initialPageCacheMode = dynamicState.value
+            const isPageOwnDynamic = Boolean(
+              pageDynamicStateRef.value ||
+                isDynamicConfig ||
+                (!isRouteStaticEligible && !hasDynamicLayoutConfig)
+            );
+            const initialPageCacheMode = isPageOwnDynamic
               ? "dynamic"
-              : isPprConfig
+              : isPprConfig || isPagePprConfig
               ? "ppr"
-              : !shouldCacheISG
-              ? "dynamic"
               : "static";
+            const initialLayoutCacheMode =
+              hasDynamicLayoutConfig || (dynamicState.value && !pageDynamicStateRef.value)
+                ? "dynamic"
+                : isPprConfig
+                ? "ppr"
+                : "static";
+            const initialPageRevalidate =
+              initialPageCacheMode === "static" &&
+              typeof revalidate === "number" &&
+              revalidate >= 1
+                ? revalidate
+                : null;
+            const initialLayoutRevalidate =
+              initialLayoutCacheMode === "static" &&
+              typeof layoutMinRevalidate === "number" &&
+              layoutMinRevalidate >= 1
+                ? layoutMinRevalidate
+                : null;
             bootstrapScriptContent +=
               "window.__DINOU_INLINE_RSC__ = true;\n" +
               `window.__DINOU_PAGE_CACHE_MODE__="${initialPageCacheMode}";\n` +
+              `window.__DINOU_LAYOUT_CACHE_MODE__="${initialLayoutCacheMode}";\n` +
+              `window.__DINOU_PAGE_REVALIDATE__=${initialPageRevalidate === null ? "null" : initialPageRevalidate};\n` +
+              `window.__DINOU_LAYOUT_REVALIDATE__=${initialLayoutRevalidate === null ? "null" : initialLayoutRevalidate};\n` +
               "window.__DINOU_RSC_P__ = window.__DINOU_RSC_P__ || [];\n" +
               "window.__DINOU_RSC_L__ = window.__DINOU_RSC_L__ || [];\n";
           }
@@ -6890,7 +7065,21 @@ async function handleRequestInner(request, platformContext = {}) {
                         fullHtml,
                         layoutRscText,
                         pageRscText,
-                        hasLayoutSeg
+                        hasLayoutSeg,
+                        {
+                          pageCacheMode: "static",
+                          layoutCacheMode: hasDynamicLayoutConfig ? "dynamic" : "static",
+                          pageRevalidate:
+                            typeof revalidate === "number" && revalidate >= 1
+                              ? revalidate
+                              : null,
+                          layoutRevalidate:
+                            !hasDynamicLayoutConfig &&
+                            typeof layoutMinRevalidate === "number" &&
+                            layoutMinRevalidate >= 1
+                              ? layoutMinRevalidate
+                              : null,
+                        }
                       );
                     }
                   }
@@ -6937,11 +7126,36 @@ async function handleRequestInner(request, platformContext = {}) {
                       new Response(pageStream).text(),
                     ]);
                     if (pageRscText && (!hasLayoutSeg || layoutRscText)) {
+                      const isBailoutPageDynamic = Boolean(
+                        pageDynamicStateRef.value ||
+                          isDynamicConfig ||
+                          !hasDynamicLayoutConfig
+                      );
+                      const isBailoutLayoutDynamic = Boolean(
+                        hasDynamicLayoutConfig ||
+                          (dynamicState.value && !pageDynamicStateRef.value)
+                      );
                       fullHtml = injectInlineRscIntoHtmlString(
                         fullHtml,
                         layoutRscText,
                         pageRscText,
-                        hasLayoutSeg
+                        hasLayoutSeg,
+                        {
+                          pageCacheMode: isBailoutPageDynamic ? "dynamic" : "static",
+                          layoutCacheMode: isBailoutLayoutDynamic ? "dynamic" : "static",
+                          pageRevalidate:
+                            !isBailoutPageDynamic &&
+                            typeof revalidate === "number" &&
+                            revalidate >= 1
+                              ? revalidate
+                              : null,
+                          layoutRevalidate:
+                            !isBailoutLayoutDynamic &&
+                            typeof layoutMinRevalidate === "number" &&
+                            layoutMinRevalidate >= 1
+                              ? layoutMinRevalidate
+                              : null,
+                        }
                       );
                     }
                   } catch (e) {}
@@ -6981,15 +7195,29 @@ async function handleRequestInner(request, platformContext = {}) {
         throw new Error(
           "[Dinou Edge] platformContext.renderHtmlStream is required for Edge rendering. Ensure your adapter is using the dual-bundle architecture with edge-ssr."
         );
-      })();
+      };
 
+    let isgPromise = inFlightKey ? inFlightGenerations.get(inFlightKey) : null;
+    let isInFlightOwner = false;
+    if (!isgPromise) {
+      isInFlightOwner = true;
+      isgPromise = runEdgeIsgRender();
       if (inFlightKey) {
         inFlightGenerations.set(inFlightKey, isgPromise);
       }
     }
 
     try {
-      const result = await isgPromise;
+      let result = await isgPromise;
+      if (
+        result &&
+        result.type === "stream" &&
+        (!isInFlightOwner || result.stream?.locked)
+      ) {
+        // Coalesced follower received a single-consumer dynamic stream (e.g. cold implicit bailout);
+        // execute an independent per-request render rather than consuming an already-locked stream.
+        result = await runEdgeIsgRender();
+      }
       if (result.type === "redirect") {
         bridge.status(result.status || 302);
         if (result.headers) {
@@ -7053,7 +7281,11 @@ async function handleRequestInner(request, platformContext = {}) {
       bridge.end(isHeadRequest ? undefined : result.html);
       return bridge.toResponse();
     } finally {
-      if (inFlightKey) {
+      if (
+        inFlightKey &&
+        isInFlightOwner &&
+        inFlightGenerations.get(inFlightKey) === isgPromise
+      ) {
         inFlightGenerations.delete(inFlightKey);
       }
     }

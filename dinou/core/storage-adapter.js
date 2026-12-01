@@ -726,6 +726,7 @@ class FileSystemStorage extends StorageAdapter {
       cleanKey.includes("layout.metadata.json") ||
       cleanKey.includes("shell.layout.json") ||
       cleanKey.includes("shell.layout.own.json") ||
+      cleanKey.includes("shell.layout.own._old.json") ||
       cleanKey.includes("shell.layout._old.json");
     const normSlotKey = cleanKey.replace(/^\/+/, "");
     const isSlotKey = normSlotKey.startsWith("slots/") || normSlotKey.endsWith("/slot.json") || normSlotKey.endsWith("/slot.metadata.json");
@@ -783,6 +784,7 @@ class FileSystemStorage extends StorageAdapter {
         cleanKey.includes("layout.metadata.json") ||
         cleanKey.includes("shell.layout.json") ||
         cleanKey.includes("shell.layout.own.json") ||
+        cleanKey.includes("shell.layout.own._old.json") ||
         cleanKey.includes("shell.layout._old.json");
       const metaFileName = isLayoutKey
         ? "layout.metadata.json"
@@ -985,6 +987,7 @@ class CloudflareKVStorage extends StorageAdapter {
       cleanKey.endsWith("layout._old.rsc") ||
       cleanKey.endsWith("shell.layout.json") ||
       cleanKey.endsWith("shell.layout.own.json") ||
+      cleanKey.endsWith("shell.layout.own._old.json") ||
       cleanKey.endsWith("shell.layout._old.json");
     const isSlotKey =
       cleanKey.startsWith("slots/") || cleanKey.endsWith("/slot.json");
@@ -2304,6 +2307,7 @@ async function readDist2Fallback(storage, key, knownTags = []) {
       writeKey.endsWith("shell.page._old.json") ||
       writeKey.endsWith("shell.layout.json") ||
       writeKey.endsWith("shell.layout.own.json") ||
+      writeKey.endsWith("shell.layout.own._old.json") ||
       writeKey.endsWith("shell.layout._old.json");
 
     if (!isMetaFile) {
@@ -2367,6 +2371,7 @@ async function readDist2Fallback(storage, key, knownTags = []) {
           writeKey.endsWith("layout._old.rsc") ||
           writeKey.endsWith("shell.layout.json") ||
           writeKey.endsWith("shell.layout.own.json") ||
+          writeKey.endsWith("shell.layout.own._old.json") ||
           writeKey.endsWith("shell.layout._old.json");
         const isSlotKey =
           writeKey.startsWith("slots/") || writeKey.endsWith("/slot.json");

@@ -3513,7 +3513,7 @@ const server = http.createServer(async (req, res) => {
       } catch (e) {}
     }
 
-    const webReq = nodeToWebRequest(req);
+    const webReq = nodeToWebRequest(req, res);
     const ssr = await getSsrModule();
     const webRes = await rscModule.handleRequest(webReq, {
       runtime: "node-bundle",
@@ -3524,8 +3524,15 @@ const server = http.createServer(async (req, res) => {
       console.log(`[DEV 404] ${req.method} ${pathname}`);
     }
 
-    if (!res.writableEnded && !res.headersSent) {
+    if (!res.writableEnded && !res.headersSent && !res.destroyed) {
       await sendWebResponseToNode(webRes, res);
+    } else if (webRes?.body && typeof webRes.body.cancel === "function") {
+      try {
+        const cancelRes = webRes.body.cancel();
+        if (cancelRes && typeof cancelRes.catch === "function") {
+          cancelRes.catch(() => {});
+        }
+      } catch (_) {}
     }
   } catch (err) {
     console.error("[Dinou Dev Server] Request error:", err);

@@ -79,6 +79,7 @@ const setBoundedPageCache = (key, value) => {
     pageCache.delete(existingKey);
     erroredPageCacheKeys.delete(existingKey);
     volatilePageCacheKeys.delete(existingKey);
+    pageCacheExpiresAt.delete(existingKey);
   }
 };
 
@@ -104,6 +105,7 @@ const setBoundedLayoutCache = (key, value) => {
     layoutCache.delete(existingKey);
     erroredLayoutCacheKeys.delete(existingKey);
     volatileLayoutCacheKeys.delete(existingKey);
+    layoutCacheExpiresAt.delete(existingKey);
   }
 };
 
@@ -764,6 +766,42 @@ const erroredPageCacheKeys = new Set();
 const erroredLayoutCacheKeys = new Set();
 const volatilePageCacheKeys = new Set();
 const volatileLayoutCacheKeys = new Set();
+const pageCacheExpiresAt = new Map();
+const layoutCacheExpiresAt = new Map();
+
+const applyPageCachePolicy = (url, rawMode, rawRevalidate) => {
+  if (isStaticExportMode()) return;
+  const mode = String(rawMode || "").toLowerCase();
+  if (mode === "ppr" || mode === "dynamic") {
+    volatilePageCacheKeys.add(url);
+    pageCacheExpiresAt.delete(url);
+  } else if (mode === "static") {
+    volatilePageCacheKeys.delete(url);
+    const secs = Number(rawRevalidate);
+    if (Number.isFinite(secs) && secs >= 1) {
+      pageCacheExpiresAt.set(url, Date.now() + secs * 1000);
+    } else {
+      pageCacheExpiresAt.delete(url);
+    }
+  }
+};
+
+const applyLayoutCachePolicy = (cacheKey, rawMode, rawRevalidate) => {
+  if (isStaticExportMode()) return;
+  const mode = String(rawMode || "").toLowerCase();
+  if (mode === "ppr" || mode === "dynamic") {
+    volatileLayoutCacheKeys.add(cacheKey);
+    layoutCacheExpiresAt.delete(cacheKey);
+  } else if (mode === "static") {
+    volatileLayoutCacheKeys.delete(cacheKey);
+    const secs = Number(rawRevalidate);
+    if (Number.isFinite(secs) && secs >= 1) {
+      layoutCacheExpiresAt.set(cacheKey, Date.now() + secs * 1000);
+    } else {
+      layoutCacheExpiresAt.delete(cacheKey);
+    }
+  }
+};
 
 const normalizeCachePathname = (p) => {
   const clean = String(p || "/").split("?")[0].split("#")[0] || "/";
@@ -776,6 +814,7 @@ const invalidateClientRouterCache = (hint) => {
   if (hint.allPages) {
     pageCache.clear();
     volatilePageCacheKeys.clear();
+    pageCacheExpiresAt.clear();
   } else if (Array.isArray(hint.pages) && hint.pages.length > 0) {
     const pageTargets = new Set(hint.pages.map(normalizeCachePathname));
     for (const k of Array.from(pageCache.keys())) {
@@ -783,12 +822,14 @@ const invalidateClientRouterCache = (hint) => {
       if (pageTargets.has(kPath)) {
         pageCache.delete(k);
         volatilePageCacheKeys.delete(k);
+        pageCacheExpiresAt.delete(k);
       }
     }
   }
   if (hint.allLayouts) {
     layoutCache.clear();
     volatileLayoutCacheKeys.clear();
+    layoutCacheExpiresAt.clear();
   } else if (Array.isArray(hint.layouts) && hint.layouts.length > 0) {
     const layoutTargets = hint.layouts.map(normalizeCachePathname);
     for (const k of Array.from(layoutCache.keys())) {
@@ -799,6 +840,7 @@ const invalidateClientRouterCache = (hint) => {
       if (matchesLayout) {
         layoutCache.delete(k);
         volatileLayoutCacheKeys.delete(k);
+        layoutCacheExpiresAt.delete(k);
       }
     }
   }
@@ -906,11 +948,11 @@ const getPagePayload = (route, isPrefetch = false, version = 0) => {
 
   const inlineRes = isInitialHydration && !version ? consumeInlineRscResponse("P") : null;
   if (inlineRes && typeof window !== "undefined") {
-    const initPageMode = String(window.__DINOU_PAGE_CACHE_MODE__ || "").toLowerCase();
+    const initPageMode = window.__DINOU_PAGE_CACHE_MODE__;
+    const initPageReval = window.__DINOU_PAGE_REVALIDATE__;
     window.__DINOU_PAGE_CACHE_MODE__ = null;
-    if (initPageMode === "ppr") {
-      volatilePageCacheKeys.add(url);
-    }
+    window.__DINOU_PAGE_REVALIDATE__ = null;
+    applyPageCachePolicy(url, initPageMode, initPageReval);
   }
   const myNavSeq = isPrefetch || isInitialHydration ? null : activeNavSeq;
   const myNavSignal =
@@ -1013,12 +1055,11 @@ const getPagePayload = (route, isPrefetch = false, version = 0) => {
         if (res.status >= 500 || res.headers.get("x-dinou-has-error") === "true") {
           erroredPageCacheKeys.add(url);
         }
-        const cacheMode = (res.headers.get("x-dinou-cache-mode") || "").toLowerCase();
-        if (cacheMode === "ppr") {
-          volatilePageCacheKeys.add(url);
-        } else if (cacheMode === "static" || cacheMode === "dynamic") {
-          volatilePageCacheKeys.delete(url);
-        }
+        applyPageCachePolicy(
+          url,
+          res.headers.get("x-dinou-cache-mode"),
+          res.headers.get("x-dinou-revalidate")
+        );
         return wrapAbortSafeResponse(res, untrackActiveNavEntry);
       }, (err) => {
         if (isStaticExportUnloading() || isSuperseded()) {
@@ -1109,6 +1150,13 @@ const getLayoutPayload = (layoutKey, searchPart = "", version = 0, isPrefetch = 
   }
 
   const inlineRes = isInitialHydration && !version ? consumeInlineRscResponse("L") : null;
+  if (inlineRes && typeof window !== "undefined") {
+    const initLayoutMode = window.__DINOU_LAYOUT_CACHE_MODE__;
+    const initLayoutReval = window.__DINOU_LAYOUT_REVALIDATE__;
+    window.__DINOU_LAYOUT_CACHE_MODE__ = null;
+    window.__DINOU_LAYOUT_REVALIDATE__ = null;
+    applyLayoutCachePolicy(cacheKey, initLayoutMode, initLayoutReval);
+  }
   const myLayoutNavSeq = isPrefetch || isInitialHydration ? null : activeNavSeq;
   const myLayoutNavSignal =
     !isPrefetch && !isInitialHydration && activeNavController
@@ -1211,12 +1259,11 @@ const getLayoutPayload = (layoutKey, searchPart = "", version = 0, isPrefetch = 
           if (res.status >= 500 || res.headers.get("x-dinou-has-error") === "true") {
             erroredLayoutCacheKeys.add(cacheKey);
           }
-          const layoutCacheMode = (res.headers.get("x-dinou-cache-mode") || "").toLowerCase();
-          if (layoutCacheMode === "ppr") {
-            volatileLayoutCacheKeys.add(cacheKey);
-          } else if (layoutCacheMode === "static" || layoutCacheMode === "dynamic") {
-            volatileLayoutCacheKeys.delete(cacheKey);
-          }
+          applyLayoutCachePolicy(
+            cacheKey,
+            res.headers.get("x-dinou-cache-mode"),
+            res.headers.get("x-dinou-revalidate")
+          );
           return wrapAbortSafeResponse(res, untrackActiveLayoutNavEntry);
         },
         (err) => {
@@ -1656,10 +1703,13 @@ function Router() {
 
     beginClientNavigation();
     clearErroredCaches();
+    const pageExp = pageCacheExpiresAt.get(routeWithoutHash);
+    const isExpiredPage = typeof pageExp === "number" && Date.now() >= pageExp;
     const isVolatilePage = volatilePageCacheKeys.has(routeWithoutHash);
-    if (options.fresh || isVolatilePage) {
+    if (options.fresh || isVolatilePage || isExpiredPage) {
       pageCache.delete(routeWithoutHash);
       volatilePageCacheKeys.delete(routeWithoutHash);
+      pageCacheExpiresAt.delete(routeWithoutHash);
     }
     const prevLayoutKey = getLayoutKey(window.location.pathname);
     const nextPathOnly = routeWithoutHash.split("?")[0] || "/";
@@ -1674,12 +1724,15 @@ function Router() {
       : null;
     let shouldBumpLayoutVersion = false;
     if (nextLayoutCacheKey) {
+      const layoutExp = layoutCacheExpiresAt.get(nextLayoutCacheKey);
+      const isExpiredLayout = typeof layoutExp === "number" && Date.now() >= layoutExp;
       if (
         nextLayoutKey !== prevLayoutKey &&
-        volatileLayoutCacheKeys.has(nextLayoutCacheKey)
+        (volatileLayoutCacheKeys.has(nextLayoutCacheKey) || isExpiredLayout)
       ) {
         layoutCache.delete(nextLayoutCacheKey);
         volatileLayoutCacheKeys.delete(nextLayoutCacheKey);
+        layoutCacheExpiresAt.delete(nextLayoutCacheKey);
       } else if (
         options.fresh &&
         nextLayoutKey === prevLayoutKey &&
