@@ -544,6 +544,7 @@ async function revalidatePage(reqPath, internalOptions = {}) {
   const cleanPath = normalizeRevalidatePath(reqPath);
   const onlyRefreshSlots = Boolean(internalOptions?.onlyRefreshSlots);
   const onlyIfExpired = Boolean(internalOptions?.onlyIfExpired);
+  const forceNewPass = Boolean(internalOptions?.forceNewPass);
   const retryDepth = Number(internalOptions?._retryDepth || 0);
   if (!onlyIfExpired && !onlyRefreshSlots) {
     recordClientRevalidationHint("page", cleanPath);
@@ -552,8 +553,12 @@ async function revalidatePage(reqPath, internalOptions = {}) {
   // Never await an outer queued inflightPageRevalidations promise when already inside
   // revalQueueStorage (holding revalState.queue), or a concurrent caller queued behind us
   // on revalState.queue would create a permanent self-deadlock.
+  // Also bypass deduplication when forceNewPass is set (e.g. post-slot-refresh host sync or
+  // revalidateTag) so a newly written slot.json never coalesces onto an already-running pass
+  // that snapshotted stale slot data before the write.
   const isInsideRevalQueue = Boolean(revalQueueStorage.getStore());
-  const useInflightDedup = !isCloudflareWorkersRuntime() && !isInsideRevalQueue;
+  const useInflightDedup =
+    !isCloudflareWorkersRuntime() && !isInsideRevalQueue && !forceNewPass;
 
   if (useInflightDedup && inflightPageRevalidations.has(inFlightKey)) {
     return inflightPageRevalidations.get(inFlightKey);
@@ -893,6 +898,7 @@ async function revalidatePage(reqPath, internalOptions = {}) {
     const newGenTime = nextMonotonicGenTime(prevGenTime);
     currentMeta.generatedAt = newGenTime;
     let didSpliceOnlyPageSlots = false;
+    let slotSnapshotGenTime = 0;
 
     let newHtml = cached ? cached.content : "";
     let renderedRsc = "";
@@ -1078,6 +1084,10 @@ async function revalidatePage(reqPath, internalOptions = {}) {
           if (pageSlotTags && pageSlotTags.size > 0) {
             currentMeta.slotTags = Array.from(pageSlotTags);
           }
+          // Capture the monotonic watermark immediately after all page slots have been read/spliced
+          // (BEFORE renderHtmlStream & async storage writes) so a concurrent getSlotJSX() persisting
+          // a newer slot.json during HTML/KV I/O always gets generatedAt > pageSlotsGeneratedAt.
+          slotSnapshotGenTime = nextMonotonicGenTime(newGenTime);
 
           const renderHtmlStream =
             typeof globalThis !== "undefined" && globalThis.__DINOU_RENDER_HTML_STREAM__;
@@ -1201,6 +1211,7 @@ async function revalidatePage(reqPath, internalOptions = {}) {
               } else {
                 renderedFullRsc = await new Response(fullRscStream).text();
               }
+              slotSnapshotGenTime = nextMonotonicGenTime(newGenTime);
             }
           }
         });
@@ -1301,7 +1312,8 @@ async function revalidatePage(reqPath, internalOptions = {}) {
     delete currentMeta.notFound;
     currentMeta.status = 200;
     currentMeta.generatedAt = commitGenTime;
-    currentMeta.pageSlotsGeneratedAt = commitGenTime;
+    currentMeta.pageSlotsGeneratedAt =
+      slotSnapshotGenTime > 0 ? slotSnapshotGenTime : commitGenTime;
 
     if (newHtml && !renderedFullRsc && !composedFromCachedLayout) {
       newHtml = newHtml.replace(
@@ -1401,7 +1413,7 @@ async function revalidatePage(reqPath, internalOptions = {}) {
         ) {
           const slotCheck = await inspectSlotsFreshness(
             currentMeta.slotTags,
-            committedGen,
+            currentMeta.pageSlotsGeneratedAt || committedGen,
             { bypassRequestCache: true }
           );
           if (slotCheck.hasNewer) {
@@ -1578,6 +1590,7 @@ async function revalidateLayout(reqPath, internalOptions = {}) {
   const onlyRefreshSlots = Boolean(internalOptions?.onlyRefreshSlots);
   const onlyIfExpired = Boolean(internalOptions?.onlyIfExpired);
   const recomposeOnly = Boolean(internalOptions?.recomposeOnly);
+  const forceNewPass = Boolean(internalOptions?.forceNewPass);
   const retryDepth = Number(internalOptions?._retryDepth || 0);
   if (!onlyIfExpired && !onlyRefreshSlots) {
     recordClientRevalidationHint("layout", targetPath);
@@ -1587,7 +1600,8 @@ async function revalidateLayout(reqPath, internalOptions = {}) {
   // revalQueueStorage (e.g. revalidatePage holding revalState.queue calling nested revalidateLayout),
   // or a concurrent caller queued behind us on revalState.queue would permanently deadlock the queue.
   const isInsideRevalQueue = Boolean(revalQueueStorage.getStore());
-  const useInflightDedup = !isCloudflareWorkersRuntime() && !isInsideRevalQueue;
+  const useInflightDedup =
+    !isCloudflareWorkersRuntime() && !isInsideRevalQueue && !forceNewPass;
 
   if (useInflightDedup && inflightLayoutRevalidations.has(inFlightKey)) {
     return inflightLayoutRevalidations.get(inFlightKey);
@@ -1751,6 +1765,7 @@ async function revalidateLayout(reqPath, internalOptions = {}) {
       let didRenderFreshLayout = false;
       let didSpliceOnlyLayoutSlots = false;
       let didRecomposeOnly = false;
+      let layoutSlotSnapshotGenTime = 0;
       let pendingShellLayoutJson = null;
       let pendingShellLayoutOwnJson = null;
       const revalDynamicState = { value: false };
@@ -2070,6 +2085,7 @@ async function revalidateLayout(reqPath, internalOptions = {}) {
           if (revalDynamicState.value) {
             return;
           }
+          layoutSlotSnapshotGenTime = nextMonotonicGenTime(newGenTime);
           if (resolvedLayoutJsx) {
             const stream = renderRSCStream(resolvedLayoutJsx, clientManifest, {
               runtime: "edge",
@@ -2205,6 +2221,8 @@ async function revalidateLayout(reqPath, internalOptions = {}) {
       delete currentMeta.notFound;
       currentMeta.status = 200;
       currentMeta.generatedAt = commitLayoutGenTime;
+      currentMeta.layoutSlotsGeneratedAt =
+        layoutSlotSnapshotGenTime > 0 ? layoutSlotSnapshotGenTime : commitLayoutGenTime;
       if (
         newLayoutRsc &&
         !didRecomposeOnly &&
@@ -2287,7 +2305,7 @@ async function revalidateLayout(reqPath, internalOptions = {}) {
           if (committedGen > 0 && lSlotTags.length > 0) {
             const slotCheck = await inspectSlotsFreshness(
               lSlotTags,
-              committedGen,
+              currentMeta.layoutSlotsGeneratedAt || committedGen,
               { bypassRequestCache: true }
             );
             if (slotCheck.hasNewer) return true;
@@ -2649,7 +2667,7 @@ async function revalidateTag(tag, options) {
           recordClientRevalidationHint("layout", p, sfCallerCtx);
         }
         try {
-          await revalidateLayout(p, opts);
+          await revalidateLayout(p, { ...(opts || {}), forceNewPass: true });
         } catch (err) {
           console.warn(`⚠️ [Dinou] revalidateTag("${tag}") layout ${p} failed:`, err?.message || err);
         }
@@ -2661,7 +2679,7 @@ async function revalidateTag(tag, options) {
           recordClientRevalidationHint("page", p, sfCallerCtx);
         }
         try {
-          await revalidatePage(p, opts);
+          await revalidatePage(p, { ...(opts || {}), forceNewPass: true });
         } catch (err) {
           console.warn(`⚠️ [Dinou] revalidateTag("${tag}") page ${p} failed:`, err?.message || err);
         }
@@ -2760,11 +2778,11 @@ async function revalidateTag(tag, options) {
   targetLayoutPaths.sort((a, b) => compareLayoutPathsAncestorFirst(a.reqPath, b.reqPath));
   for (const { reqPath, onlyRefreshSlots } of targetLayoutPaths) {
     recordClientRevalidationHint("layout", reqPath, sfCallerCtx);
-    await revalidateLayout(reqPath, { onlyRefreshSlots });
+    await revalidateLayout(reqPath, { onlyRefreshSlots, forceNewPass: true });
   }
   for (const { reqPath, onlyRefreshSlots } of targetPagePaths) {
     recordClientRevalidationHint("page", reqPath, sfCallerCtx);
-    await revalidatePage(reqPath, { onlyRefreshSlots });
+    await revalidatePage(reqPath, { onlyRefreshSlots, forceNewPass: true });
   }
   if (targetLayoutPaths.length === 0 && targetPagePaths.length === 0) {
     recordClientRevalidationHint("allPages", true, sfCallerCtx);

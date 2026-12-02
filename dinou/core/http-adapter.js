@@ -49,6 +49,8 @@ function nodeToWebRequest(req, res) {
   }
 
   let abortController = null;
+  let retainedWebRequest = null;
+  let attachAbortListeners = false;
   const hasAbortSources = Boolean(
     (req && typeof req.once === "function") ||
       (res && typeof res.once === "function")
@@ -67,23 +69,33 @@ function nodeToWebRequest(req, res) {
       removeListenerSafe(req, "aborted", onAbort);
       removeListenerSafe(res, "close", onResClose);
       removeListenerSafe(res, "finish", cleanup);
+      retainedWebRequest = null;
     };
     const onAbort = () => {
+      const keepRequest = retainedWebRequest;
       cleanup();
       if (!abortController.signal.aborted) {
         abortController.abort();
       }
+      if (keepRequest && !keepRequest.signal.aborted) {
+        // keepRequest retains Undici's WeakRef(Request) across abort().
+      }
     };
     const onResClose = () => {
+      const keepRequest = retainedWebRequest;
       const abortedPrematurely = Boolean(res && !res.writableEnded);
       cleanup();
       if (abortedPrematurely && !abortController.signal.aborted) {
         abortController.abort();
       }
+      if (keepRequest && !keepRequest.signal.aborted) {
+        // keepRequest retains Undici's WeakRef(Request) across abort().
+      }
     };
     if (req?.aborted || (res && res.destroyed && !res.writableEnded)) {
       abortController.abort();
     } else {
+      attachAbortListeners = true;
       if (req && typeof req.once === "function") {
         req.once("aborted", onAbort);
       }
@@ -106,7 +118,18 @@ function nodeToWebRequest(req, res) {
     init.duplex = "half";
   }
 
-  return new Request(url, init);
+  const webRequest = new Request(url, init);
+  if (attachAbortListeners) {
+    // Keep a strong reference to `webRequest` until the response finishes or
+    // closes (`cleanup()`). In Node.js / Undici, `new Request(url, { signal })`
+    // forwards aborts from `init.signal` through a WeakRef to the `Request`
+    // instance itself (not just `request.signal`); once `sendWebResponseToNode()`
+    // returns after starting an async streaming pump (e.g. SSE), V8 GC can
+    // collect `webRequest` mid-stream, silently dropping `request.signal` abort
+    // propagation even when `"abort"` listeners are attached.
+    retainedWebRequest = webRequest;
+  }
+  return webRequest;
 }
 
 /**
@@ -240,15 +263,19 @@ async function sendWebResponseToNode(webResponse, res) {
     }
     const reader = webResponse.body.getReader();
     let clientClosed = false;
+    const cancelReaderOnce = () => {
+      if (clientClosed) return;
+      clientClosed = true;
+      try {
+        const cancelRes = reader.cancel();
+        if (cancelRes && typeof cancelRes.catch === "function") {
+          cancelRes.catch(() => {});
+        }
+      } catch (_) {}
+    };
     const onResClose = () => {
       if (!res.writableEnded) {
-        clientClosed = true;
-        try {
-          const cancelRes = reader.cancel();
-          if (cancelRes && typeof cancelRes.catch === "function") {
-            cancelRes.catch(() => {});
-          }
-        } catch (_) {}
+        cancelReaderOnce();
       }
     };
     const cleanup = () => {
@@ -265,7 +292,11 @@ async function sendWebResponseToNode(webResponse, res) {
       try {
         while (true) {
           const { done, value } = await reader.read();
-          if (done || clientClosed || res.destroyed || res.writableEnded) {
+          if (done) {
+            break;
+          }
+          if (clientClosed || res.destroyed || res.writableEnded) {
+            cancelReaderOnce();
             break;
           }
           if (value && value.byteLength > 0) {
@@ -314,7 +345,9 @@ async function sendWebResponseToNode(webResponse, res) {
           err?.code === "ERR_STREAM_PREMATURE_CLOSE" ||
           err?.code === "ECONNRESET" ||
           err?.name === "AbortError";
-        if (!isBenignAbort) {
+        if (isBenignAbort) {
+          cancelReaderOnce();
+        } else {
           console.error("[http-adapter] Error in response stream:", err);
           if (!res.headersSent) {
             res.statusCode = 500;
