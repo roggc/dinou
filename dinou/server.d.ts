@@ -187,7 +187,7 @@ export declare function DinouCacheSlot(props: DinouCacheSlotProps): Promise<Reac
 export declare function noDynamic(): void;
 
 /**
- * Gets the current server request context (`req`, `res`, `env`, `ctx`) synchronously.
+ * Gets the current server request context (`req`, `res`, `env`, `ctx`, `cspNonce`) synchronously.
  * Safe to call inside Server Components, `page_functions.ts` / `layout_functions.ts`,
  * `plugin.onRequest`, and `"use server"` Server Functions across all runtimes.
  * @returns The active request context store (with `env` always populated on the server).

@@ -151,6 +151,7 @@ const RESERVED_CTX_KEYS = new Set([
   "_redirectLocation",
   "_dinouUseIdCount",
   "_dinouTimedOutStorages",
+  "cspNonce",
 ]);
 
 const RESERVED_REQ_KEYS = new Set([
@@ -168,6 +169,9 @@ const RESERVED_REQ_KEYS = new Set([
 
 function copyCustomContextProperties(source, target) {
   if (!source || !target) return;
+  if (source.cspNonce !== undefined) {
+    target.cspNonce = source.cspNonce;
+  }
   for (const key of Object.keys(source)) {
     if (!RESERVED_CTX_KEYS.has(key)) {
       target[key] = source[key];
@@ -182,12 +186,26 @@ function copyCustomContextProperties(source, target) {
   }
 }
 
+function hasCustomContextProperties(ctx) {
+  if (!ctx || typeof ctx !== "object") return false;
+  for (const key of Object.keys(ctx)) {
+    if (!RESERVED_CTX_KEYS.has(key)) return true;
+  }
+  if (ctx.req && typeof ctx.req === "object") {
+    for (const key of Object.keys(ctx.req)) {
+      if (!RESERVED_REQ_KEYS.has(key)) return true;
+    }
+  }
+  return false;
+}
+
 export {
   requestStorage,
   getContext,
   setCurrentContext,
   getCurrentContext,
   copyCustomContextProperties,
+  hasCustomContextProperties,
 };
 export default {
   requestStorage,
@@ -195,4 +213,5 @@ export default {
   setCurrentContext,
   getCurrentContext,
   copyCustomContextProperties,
+  hasCustomContextProperties,
 };

@@ -415,7 +415,16 @@ async function composeLayoutChainFromOwnFragments(activeChain, storage, options 
     refreshSlotsForKeys = null, // Set<cleanLayoutKey> | "all"
     currentPath = "/",
     persistRefreshedOwnKeys = false,
+    causalBuildId = null,
+    useOldOwn = false,
   } = options;
+
+  const numericCausalBuildId =
+    causalBuildId !== null && causalBuildId !== undefined && causalBuildId !== ""
+      ? Number(causalBuildId)
+      : NaN;
+  const hasCausalBuildId =
+    Number.isFinite(numericCausalBuildId) && numericCausalBuildId > 0;
 
   let composedTree = null;
   let runningOffset = 0;
@@ -439,11 +448,27 @@ async function composeLayoutChainFromOwnFragments(activeChain, storage, options 
     await Promise.all(
       levelsToPrefetch.map(async ({ idx, key }) => {
         const ownKey = key ? `${key}/shell.layout.own.json` : "shell.layout.own.json";
-        const [ownItem, lMeta] = await Promise.all([
-          readStorageArtifact(storage, ownKey, platformContext, reqUrl),
-          readLayoutMeta(storage, key, platformContext, reqUrl),
-        ]);
-        prefetchedLevels.set(idx, { ownItem, lMeta, ownKey });
+        const ownOldKey = key
+          ? `${key}/shell.layout.own._old.json`
+          : "shell.layout.own._old.json";
+        const lMeta = await readLayoutMeta(storage, key, platformContext, reqUrl);
+        const levelGen = Number(lMeta?.generatedAt || 0);
+        const shouldUseOldOwn = Boolean(
+          useOldOwn ||
+            (hasCausalBuildId && levelGen > 0 && numericCausalBuildId < levelGen)
+        );
+        let ownItem = null;
+        let usedOldOwn = false;
+        if (shouldUseOldOwn) {
+          ownItem = await readStorageArtifact(storage, ownOldKey, platformContext, reqUrl);
+          if (ownItem && ownItem.content) {
+            usedOldOwn = true;
+          }
+        }
+        if (!ownItem && !lMeta?.dynamic) {
+          ownItem = await readStorageArtifact(storage, ownKey, platformContext, reqUrl);
+        }
+        prefetchedLevels.set(idx, { ownItem, lMeta, ownKey, usedOldOwn });
       })
     );
   }
@@ -473,10 +498,11 @@ async function composeLayoutChainFromOwnFragments(activeChain, storage, options 
         prefetched?.ownKey || (key ? `${key}/shell.layout.own.json` : "shell.layout.own.json");
       const ownItem = prefetched?.ownItem ?? null;
       const lMeta = prefetched?.lMeta ?? null;
+      const usedOldOwn = Boolean(prefetched?.usedOldOwn);
       if (!ownItem || !ownItem.content || !ownItem.content.trim().startsWith("{")) {
         return null;
       }
-      if (lMeta?.dynamic) {
+      if (lMeta?.dynamic && !usedOldOwn) {
         return null;
       }
       try {
@@ -486,8 +512,10 @@ async function composeLayoutChainFromOwnFragments(activeChain, storage, options 
       }
 
       const shouldRefreshSlots =
-        refreshSlotsForKeys === "all" ||
-        (refreshSlotsForKeys instanceof Set && refreshSlotsForKeys.has(key));
+        !usedOldOwn &&
+        !hasCausalBuildId &&
+        (refreshSlotsForKeys === "all" ||
+          (refreshSlotsForKeys instanceof Set && refreshSlotsForKeys.has(key)));
       if (shouldRefreshSlots) {
         const ctx = getContext();
         const prevLayoutSlotTags = ctx?._layoutSlotTags;
@@ -631,18 +659,41 @@ async function spliceSingleLayoutOwnHoles(entry, storage, options = {}) {
     reqSegments = [],
     queryObj = {},
     isDevelopment = false,
+    causalBuildId = null,
+    useOldOwn = false,
   } = options;
 
   const key = entry.cleanLayoutKey || "";
   const ownKey = key ? `${key}/shell.layout.own.json` : "shell.layout.own.json";
-  const [ownItem, lMeta] = await Promise.all([
-    readStorageArtifact(storage, ownKey, platformContext, reqUrl),
-    readLayoutMeta(storage, key, platformContext, reqUrl),
-  ]);
+  const ownOldKey = key ? `${key}/shell.layout.own._old.json` : "shell.layout.own._old.json";
+  const lMeta = await readLayoutMeta(storage, key, platformContext, reqUrl);
+  const numericCausalBuildId =
+    causalBuildId !== null && causalBuildId !== undefined && causalBuildId !== ""
+      ? Number(causalBuildId)
+      : NaN;
+  const levelGen = Number(lMeta?.generatedAt || 0);
+  const shouldUseOldOwn = Boolean(
+    useOldOwn ||
+      (Number.isFinite(numericCausalBuildId) &&
+        numericCausalBuildId > 0 &&
+        levelGen > 0 &&
+        numericCausalBuildId < levelGen)
+  );
+  let ownItem = null;
+  let usedOldOwn = false;
+  if (shouldUseOldOwn) {
+    ownItem = await readStorageArtifact(storage, ownOldKey, platformContext, reqUrl);
+    if (ownItem && ownItem.content) {
+      usedOldOwn = true;
+    }
+  }
+  if (!ownItem && !lMeta?.dynamic) {
+    ownItem = await readStorageArtifact(storage, ownKey, platformContext, reqUrl);
+  }
   if (!ownItem || !ownItem.content || !ownItem.content.trim().startsWith("{")) {
     return null;
   }
-  if (lMeta?.dynamic) {
+  if (lMeta?.dynamic && !usedOldOwn) {
     return null;
   }
   let cachedOwnTree;
@@ -650,6 +701,19 @@ async function spliceSingleLayoutOwnHoles(entry, storage, options = {}) {
     cachedOwnTree = deserializeJSX(ownItem.content);
   } catch (e) {
     return null;
+  }
+
+  if (usedOldOwn && lMeta?.dynamic) {
+    // Layout transitioned mid-ISR to dynamic/redirect/404 after T1; preserve causal T1 shell
+    // without executing the new layout_functions.getProps() against the outer response bridge.
+    return {
+      ownTree: cachedOwnTree,
+      ownHoles: [],
+      ownSuspenseCount: 0,
+      ownSlotTags: Array.isArray(lMeta?.ownSlotTags) ? lMeta.ownSlotTags : [],
+      effectivePpr: false,
+      placeholder: createLayoutChildrenPlaceholder(),
+    };
   }
 
   const layoutModule = await importModule(entry.layoutPath);

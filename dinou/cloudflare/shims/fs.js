@@ -77,6 +77,7 @@ export const statSync = (p) => {
 export const mkdirSync = () => {};
 export const writeFileSync = () => {};
 export const rmSync = () => {};
+export const unlinkSync = () => {};
 export const copyFileSync = () => {};
 export const realpathSync = (p) => p;
 
@@ -87,6 +88,7 @@ export const promises = {
   stat: async (p) => statSync(p),
   mkdir: async () => {},
   rm: async () => {},
+  unlink: async () => {},
   copyFile: async () => {},
 };
 
@@ -98,6 +100,7 @@ export default {
   mkdirSync,
   writeFileSync,
   rmSync,
+  unlinkSync,
   copyFileSync,
   realpathSync,
   promises,

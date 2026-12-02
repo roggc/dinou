@@ -31,9 +31,33 @@ export default function serverFunctionsPlugin({
         : /\.[jt]sx?$/;
       const root = process.cwd();
       const serverFunctions = new Map(); // Collect server functions here: Map<relativePath, Set<exports>>
-      const sfCache = new Map(); // Cache by path: { mtimeMs, isServer, relativePath, exportsSet, proxyCode }
+      const sfCache = new Map(); // Cache by normalized path: { mtimeMs, size, isServer, relativePath, exportsSet, proxyCode }
       let sfTime = 0;
       let sfCount = 0;
+
+      const buildProxyCode = (relativePath, exports) => {
+        const fileUrl = `file:///${relativePath}`;
+        let proxyCode = `
+            import { createServerFunctionProxy } from "/__SERVER_FUNCTION_PROXY__";
+          `;
+
+        for (const exp of exports) {
+          const key =
+            exp === "default" ? `${fileUrl}#default` : `${fileUrl}#${exp}`;
+
+          if (exp === "default") {
+            proxyCode += `export default createServerFunctionProxy(${JSON.stringify(
+              key
+            )});\n`;
+          } else {
+            proxyCode += `export const ${exp} = createServerFunctionProxy(${JSON.stringify(
+              key
+            )});\n`;
+          }
+        }
+
+        return proxyCode;
+      };
 
       build.onStart(() => {
         sfTime = 0;
@@ -46,11 +70,9 @@ export default function serverFunctionsPlugin({
         const relFromRoot = path.relative(root, args.path).replace(/\\/g, "/");
         if (normPath.includes("/node_modules/") || relFromRoot.startsWith(".dinou/")) return null;
 
-        if (serverFilesSet) {
-          const absNorm = normalizeNormPath(args.path);
-          if (!serverFilesSet.has(absNorm)) {
-            return null;
-          }
+        const cacheKey = normalizeNormPath(args.path);
+        if (serverFilesSet && !serverFilesSet.has(cacheKey)) {
+          return null;
         }
 
         const t0 = Date.now();
@@ -62,8 +84,13 @@ export default function serverFunctionsPlugin({
             return null;
           }
 
-          const cached = sfCache.get(args.path);
-          if (cached && cached.mtimeMs === stat.mtimeMs && (!cached.isServer || cached.proxyCode)) {
+          const cached = sfCache.get(cacheKey);
+          if (
+            cached &&
+            cached.mtimeMs === stat.mtimeMs &&
+            cached.size === stat.size &&
+            (!cached.isServer || cached.proxyCode)
+          ) {
             if (!cached.isServer) return null;
             serverFunctions.set(cached.relativePath, cached.exportsSet);
             return { contents: cached.proxyCode, loader: "js", watchFiles: [args.path] };
@@ -73,7 +100,11 @@ export default function serverFunctionsPlugin({
           const isModuleLevel = useServerRegex.test(code.trim());
 
           if (!isModuleLevel && !hasServerFunctions(code)) {
-            sfCache.set(args.path, { mtimeMs: stat.mtimeMs, isServer: false });
+            sfCache.set(cacheKey, {
+              mtimeMs: stat.mtimeMs,
+              size: stat.size,
+              isServer: false,
+            });
             return null;
           }
 
@@ -81,7 +112,11 @@ export default function serverFunctionsPlugin({
             ? parseExports(code)
             : extractServerFunctions(code, args.path);
           if (!exports || exports.length === 0) {
-            sfCache.set(args.path, { mtimeMs: stat.mtimeMs, isServer: false });
+            sfCache.set(cacheKey, {
+              mtimeMs: stat.mtimeMs,
+              size: stat.size,
+              isServer: false,
+            });
             return null;
           }
 
@@ -89,30 +124,11 @@ export default function serverFunctionsPlugin({
           const exportsSet = new Set(exports);
           serverFunctions.set(relativePath, exportsSet); // Save exports as a Set to guarantee uniqueness
 
-          const fileUrl = `file:///${relativePath}`;
+          const proxyCode = buildProxyCode(relativePath, exports);
 
-          // Generate proxy code that forwards calls to the server instead of executing the actual code
-          let proxyCode = `
-            import { createServerFunctionProxy } from "/__SERVER_FUNCTION_PROXY__";
-          `;
-
-          for (const exp of exports) {
-            const key =
-              exp === "default" ? `${fileUrl}#default` : `${fileUrl}#${exp}`;
-
-            if (exp === "default") {
-              proxyCode += `export default createServerFunctionProxy(${JSON.stringify(
-                key
-              )});\n`;
-            } else {
-              proxyCode += `export const ${exp} = createServerFunctionProxy(${JSON.stringify(
-                key
-              )});\n`;
-            }
-          }
-
-          sfCache.set(args.path, {
+          sfCache.set(cacheKey, {
             mtimeMs: stat.mtimeMs,
+            size: stat.size,
             isServer: true,
             relativePath,
             exportsSet,
@@ -142,7 +158,11 @@ export default function serverFunctionsPlugin({
               try {
                 const stat = await fs.stat(filePath);
                 const cached = sfCache.get(filePath);
-                if (cached && cached.mtimeMs === stat.mtimeMs) {
+                if (
+                  cached &&
+                  cached.mtimeMs === stat.mtimeMs &&
+                  cached.size === stat.size
+                ) {
                   if (cached.isServer && cached.exportsSet) {
                     serverFunctions.set(rel, cached.exportsSet);
                   } else {
@@ -164,15 +184,17 @@ export default function serverFunctionsPlugin({
                   serverFunctions.set(rel, exportsSet);
                   sfCache.set(filePath, {
                     mtimeMs: stat.mtimeMs,
+                    size: stat.size,
                     isServer: true,
                     relativePath: rel,
                     exportsSet,
-                    proxyCode: cached?.proxyCode || "",
+                    proxyCode: buildProxyCode(rel, exports),
                   });
                 } else {
                   serverFunctions.delete(rel);
                   sfCache.set(filePath, {
                     mtimeMs: stat.mtimeMs,
+                    size: stat.size,
                     isServer: false,
                   });
                 }

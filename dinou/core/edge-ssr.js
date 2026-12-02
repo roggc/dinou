@@ -370,6 +370,7 @@ export async function renderRscStreamToHtmlStream(rscStream, consumerManifest, o
     const htmlStream = await renderToReadableStream(elementTree, {
       bootstrapModules: options.bootstrapModules || ["/main.js"],
       bootstrapScriptContent: options.bootstrapScriptContent,
+      ...(options.nonce ? { nonce: options.nonce } : {}),
       onError(error) {
         if (options.onError) {
           options.onError(error);

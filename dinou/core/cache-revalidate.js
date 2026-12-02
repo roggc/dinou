@@ -1630,6 +1630,7 @@ async function revalidateLayout(reqPath, internalOptions = {}) {
       const layoutMetaKey = cleanPathKey ? `${cleanPathKey}/layout.metadata.json` : "layout.metadata.json";
       const shellLayoutKey = cleanPathKey ? `${cleanPathKey}/shell.layout.json` : "shell.layout.json";
       const shellLayoutOwnKey = cleanPathKey ? `${cleanPathKey}/shell.layout.own.json` : "shell.layout.own.json";
+      const shellLayoutOwnOldKey = cleanPathKey ? `${cleanPathKey}/shell.layout.own._old.json` : "shell.layout.own._old.json";
       const shellLayoutOldKey = cleanPathKey ? `${cleanPathKey}/shell.layout._old.json` : "shell.layout._old.json";
 
       let cached = await readEdgeStorageOrAsset(storage, layoutRscKey);
@@ -2098,7 +2099,7 @@ async function revalidateLayout(reqPath, internalOptions = {}) {
       if (revalDynamicState.value || layoutHasRedirected) {
         // Preserve causal layout _old snapshots BEFORE advancing layout.metadata.json and
         // evicting current layout artifacts so in-flight tabs hydrating T_prev receive
-        // matching layout._old.rsc / shell.layout._old.json with zero #418!
+        // matching layout._old.rsc / shell.layout._old.json / shell.layout.own._old.json with zero #418!
         try {
           if (cached && cached.content) {
             await storage.set(layoutOldRscKey, cached.content);
@@ -2106,6 +2107,10 @@ async function revalidateLayout(reqPath, internalOptions = {}) {
           const prevShellLayout = await readEdgeStorageOrAsset(storage, shellLayoutKey);
           if (prevShellLayout && prevShellLayout.content) {
             await storage.set(shellLayoutOldKey, prevShellLayout.content);
+          }
+          const prevShellLayoutOwn = await readEdgeStorageOrAsset(storage, shellLayoutOwnKey);
+          if (prevShellLayoutOwn && prevShellLayoutOwn.content) {
+            await storage.set(shellLayoutOwnOldKey, prevShellLayoutOwn.content);
           }
         } catch (e) {}
         try {
@@ -2138,6 +2143,10 @@ async function revalidateLayout(reqPath, internalOptions = {}) {
               const prevShellLayout = await readEdgeStorageOrAsset(storage, shellLayoutKey);
               if (prevShellLayout && prevShellLayout.content) {
                 await storage.set(shellLayoutOldKey, prevShellLayout.content);
+              }
+              const prevShellLayoutOwn = await readEdgeStorageOrAsset(storage, shellLayoutOwnKey);
+              if (prevShellLayoutOwn && prevShellLayoutOwn.content) {
+                await storage.set(shellLayoutOwnOldKey, prevShellLayoutOwn.content);
               }
               await storage.set(
                 layoutMetaKey,
@@ -2181,6 +2190,12 @@ async function revalidateLayout(reqPath, internalOptions = {}) {
           const prevShellLayout = await readEdgeStorageOrAsset(storage, shellLayoutKey);
           if (prevShellLayout && prevShellLayout.content) {
             await storage.set(shellLayoutOldKey, prevShellLayout.content);
+          }
+        }
+        if (pendingShellLayoutOwnJson) {
+          const prevShellLayoutOwn = await readEdgeStorageOrAsset(storage, shellLayoutOwnKey);
+          if (prevShellLayoutOwn && prevShellLayoutOwn.content) {
+            await storage.set(shellLayoutOwnOldKey, prevShellLayoutOwn.content);
           }
         }
       } catch (e) {}

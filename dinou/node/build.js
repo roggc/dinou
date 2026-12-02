@@ -253,10 +253,17 @@ export async function startServer(port = PORT, host = process.env.HOST || undefi
         }
       }
 
-      const webReq = nodeToWebRequest(req);
+      const webReq = nodeToWebRequest(req, res);
       const webRes = await fetch(webReq);
       if (!res.writableEnded && !res.headersSent && !res.destroyed) {
         await sendWebResponseToNode(webRes, res);
+      } else if (webRes?.body && typeof webRes.body.cancel === "function") {
+        try {
+          const cancelRes = webRes.body.cancel();
+          if (cancelRes && typeof cancelRes.catch === "function") {
+            cancelRes.catch(() => {});
+          }
+        } catch (_) {}
       }
     } catch (err) {
       console.error("[Dinou Node Server] Request error:", err);

@@ -124,6 +124,18 @@ export interface RequestContextStore {
   ctx?: any;
 
   /**
+   * Per-request Content-Security-Policy (CSP) script nonce.
+   * Automatically resolved by Dinou from (in priority order):
+   * 1. Explicit assignment in `plugin.onRequest` (`context.cspNonce = nonce`)
+   * 2. `'nonce-...'` extracted from the `Content-Security-Policy` (or `-Report-Only`) response header
+   * 3. Incoming `x-nonce` request header (e.g. from a reverse proxy or CDN)
+   *
+   * When present on an HTML response, Dinou stamps `nonce="..."` onto all `<script>` tags
+   * at HTTP delivery time (keeping cached SSG/ISR/PPR shells nonce-free in storage).
+   */
+  cspNonce?: string;
+
+  /**
    * Any custom properties attached to context by plugins (e.g., context.user, context.auth).
    */
   [key: string]: any;
@@ -1010,7 +1022,9 @@ export type PeelOptionalRouteSegments<Path extends string> =
       : never);
 
 export type DinouEffectiveRoutePattern =
-  PeelOptionalRouteSegments<DinouNavigableRouteKey>;
+  DinouRouter.Register extends { effectivePatterns: infer EP extends string }
+    ? EP
+    : PeelOptionalRouteSegments<DinouNavigableRouteKey>;
 
 export type DinouFromSlashRoute =
   | DinouNavigableRouteKey
@@ -1023,7 +1037,9 @@ export type DinouFromSlashRoute =
   | (DinouRouter.Register extends { errorParams: infer EP }
       ? Exclude<Extract<keyof EP, string>, `${string}/@${string}`>
       : never)
-  | ExtractParentDirectories<DinouNavigableRouteKey>;
+  | (DinouRouter.Register extends { parentDirectories: infer PD extends string }
+      ? PD
+      : ExtractParentDirectories<DinouNavigableRouteKey>);
 
 /**
  * Valid origin directory patterns accepted by the `from` prop on `<Link>` and `{ from }` option on `useRouter()`.
@@ -1251,6 +1267,14 @@ type DistributeRelativeRecords<
   ? RelativeTargetRecord<FromSegs, SplitRouteSegments<Targets>>
   : never;
 
+type DinouRegisteredInternalRoute =
+  DinouRouter.Register extends { internalRoute: infer IR extends string }
+    ? IR
+    : never;
+
+type StripLeadingSlash<S extends string> =
+  S extends `/${infer Rest}` ? (Rest extends "" ? never : Rest) : never;
+
 type PackRelativeTarget<
   Rec extends { c: string; e: string; t: string },
   C extends string = Rec["c"],
@@ -1261,10 +1285,106 @@ type PackRelativeTarget<
   | C
   | ((E | T | `${Base}?${string}` | `${Base}#${string}`) & Record<never, never>);
 
-export type DinouRelativeDynamicPattern<TFrom extends string> = Extract<
-  DistributeAllRelativePatterns<CleanRoutePath<TFrom>, DinouEffectiveRoutePattern>,
+type PackRootRelativeTarget<
+  Primary extends string,
+  Extra extends string,
+  HasRoot extends boolean,
+  AllBase extends string = Primary | Extra | (HasRoot extends true ? "." | "./" : never)
+> =
+  | (HasRoot extends true ? "." : never)
+  | Primary
+  | ((
+      | (HasRoot extends true ? "./" : never)
+      | Extra
+      | `${AllBase}?${string}`
+      | `${AllBase}#${string}`
+    ) & Record<never, never>);
+
+type CrossTreeRelativeExtras<
+  FromSegs extends string[],
+  FirstSeg extends string
+> = HasVariableLengthSegment<FromSegs> extends true
+  ? never
+  : JoinSlash<ToDotDotSegments<FromSegs>> extends infer Dots extends string
+    ? Exclude<
+        DinouEffectiveRoutePattern | DinouRegisteredInternalRoute,
+        "/" | `/${FirstSeg}` | `/${FirstSeg}/${string}`
+      > extends infer Cross extends string
+      ? [Cross] extends [never]
+        ? never
+        :
+            | `${Dots}${Cross}`
+            | `${Dots}${Cross}?${string}`
+            | `${Dots}${Cross}#${string}`
+            | ([DinouRegisteredInternalRoute] extends [never]
+                ? DistributeRelativeTemplatesFromSegs<
+                    FromSegs,
+                    Exclude<DinouDynamicRoutePattern, `/${FirstSeg}` | `/${FirstSeg}/${string}`>
+                  > extends infer CrossT extends string
+                  ? CrossT | `${CrossT}?${string}` | `${CrossT}#${string}`
+                  : never
+                : never)
+      : never
+    : never;
+
+type RelativeLinkTargetFromSegs<FromSegs extends string[]> =
+  FromSegs extends [infer FirstSeg extends string, ...string[]]
+    ? | PackRelativeTarget<
+          DistributeRelativeRecords<
+            FromSegs,
+            Extract<
+              DinouEffectiveRoutePattern,
+              "/" | `/${FirstSeg}` | `/${FirstSeg}/${string}`
+            >
+          >
+        >
+      | (CrossTreeRelativeExtras<FromSegs, FirstSeg> & Record<never, never>)
+    : PackRootRelativeTarget<
+        StripLeadingSlash<DinouEffectiveRoutePattern> extends infer Bare extends string
+          ? Bare | `./${Bare}`
+          : never,
+        [DinouRegisteredInternalRoute] extends [never]
+          ? DistributeRelativeTemplatesFromSegs<[], DinouDynamicRoutePattern>
+          : StripLeadingSlash<DinouRegisteredInternalRoute> extends infer IRBare extends string
+            ? IRBare | `./${IRBare}`
+            : never,
+        "/" extends DinouEffectiveRoutePattern ? true : false
+      >;
+
+type DinouEffectiveDynamicPattern = Extract<
+  DinouEffectiveRoutePattern,
   `${string}[${string}]${string}`
 >;
+
+type RelativeDynamicPatternFromSegs<FromSegs extends string[]> =
+  FromSegs extends [infer FirstSeg extends string, ...string[]]
+    ? | Extract<
+          DistributeAllRelativePatternsFromSegs<
+            FromSegs,
+            Extract<DinouEffectiveDynamicPattern, `/${FirstSeg}` | `/${FirstSeg}/${string}`>
+          >,
+          `${string}[${string}]${string}`
+        >
+      | (HasVariableLengthSegment<FromSegs> extends true
+          ? never
+          : JoinSlash<ToDotDotSegments<FromSegs>> extends infer Dots extends string
+            ? Exclude<
+                DinouEffectiveDynamicPattern,
+                `/${FirstSeg}` | `/${FirstSeg}/${string}`
+              > extends infer CrossDyn extends string
+              ? [CrossDyn] extends [never]
+                ? never
+                : `${Dots}${CrossDyn}`
+              : never
+            : never)
+    : StripLeadingSlash<DinouEffectiveDynamicPattern> extends infer BareDyn extends string
+      ? BareDyn | `./${BareDyn}`
+      : never;
+
+export type DinouRelativeDynamicPattern<TFrom extends string> =
+  SplitRouteSegments<CleanRoutePath<TFrom>> extends infer FromSegs extends string[]
+    ? RelativeDynamicPatternFromSegs<FromSegs>
+    : never;
 
 /**
  * Valid relative navigation targets from origin `TFrom` (supporting both bare `"sub"` and `"./sub"`,
@@ -1276,7 +1396,7 @@ export type DinouRelativeLinkTarget<TFrom extends string> =
     : [string] extends [TFrom]
       ? string
       : SplitRouteSegments<CleanRoutePath<TFrom>> extends infer FromSegs extends string[]
-        ? PackRelativeTarget<DistributeRelativeRecords<FromSegs, DinouEffectiveRoutePattern>>
+        ? RelativeLinkTargetFromSegs<FromSegs>
         : never;
 
 export type DinouLinkTargetForFrom<TFrom extends string | undefined> =

@@ -1018,6 +1018,42 @@ function generateRouteTypes(projectRoot = process.cwd(), options = {}) {
   const slotParamsEntries = formatParamsMapEntries(slotParamsMap);
   const errorParamsEntries = formatParamsMapEntries(errorParamsMap);
 
+  const navigableKeys = Object.keys(navigableParamsMap);
+  const parentDirsSet = new Set(["/"]);
+  const effectivePatternsSet = new Set();
+  for (const navKey of navigableKeys) {
+    effectivePatternsSet.add(navKey);
+    const segs = navKey.split("/").filter(Boolean);
+    let acc = "";
+    for (const s of segs) {
+      acc += "/" + s;
+      parentDirsSet.add(acc);
+    }
+    let cur = [...segs];
+    while (
+      cur.length > 0 &&
+      cur[cur.length - 1].startsWith("[[") &&
+      cur[cur.length - 1].endsWith("]]")
+    ) {
+      cur.pop();
+      effectivePatternsSet.add(cur.length === 0 ? "/" : "/" + cur.join("/"));
+    }
+  }
+  const parentDirectoriesUnion =
+    navigableKeys.length > 0
+      ? Array.from(parentDirsSet)
+          .sort()
+          .map((p) => `  | ${JSON.stringify(p)}`)
+          .join("\n")
+      : "  | never";
+  const effectivePatternsUnion =
+    effectivePatternsSet.size > 0
+      ? Array.from(effectivePatternsSet)
+          .sort()
+          .map((p) => `  | ${JSON.stringify(p)}`)
+          .join("\n")
+      : "  | never";
+
   const formatInterfaceBody = (body) => (body ? `\n${body}\n  ` : "");
   const customAssetExts = readCustomAssetExtensionsSync(projectRoot);
   // Wildcard ambient module declarations (`declare module "*.glb"`) MUST live in a
@@ -1074,6 +1110,12 @@ ${dynamicUnion};
         | DinouRelativeOrExternalRoute
       ) & Record<never, never>);
 
+  export type DinouParentDirectories =
+${parentDirectoriesUnion};
+
+  export type DinouEffectiveRoutePatterns =
+${effectivePatternsUnion};
+
   export interface DinouNavigableParamsMap {${formatInterfaceBody(navigableParamsEntries)}}
 
   export interface DinouRouteParamsMap {${formatInterfaceBody(paramsEntries)}}
@@ -1089,6 +1131,9 @@ ${dynamicUnion};
   namespace DinouRouter {
     interface Register {
       route: DinouGeneratedRoute;
+      internalRoute: DinouInternalRoute;
+      parentDirectories: DinouParentDirectories;
+      effectivePatterns: DinouEffectiveRoutePatterns;
       navigableParams: DinouNavigableParamsMap;
       params: DinouRouteParamsMap;
       layoutParams: DinouLayoutParamsMap;
