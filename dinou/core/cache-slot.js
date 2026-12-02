@@ -1932,7 +1932,10 @@ async function getSlotJSX(slotId, options = {}) {
             );
             if (lTags.some((t) => slotTagsToMatch.has(t))) {
               const { revalidateLayout } = await import("./cache-revalidate.js");
-              await revalidateLayout(lKey ? "/" + lKey : "/", { onlyRefreshSlots: true });
+              await revalidateLayout(lKey ? "/" + lKey : "/", {
+                onlyRefreshSlots: true,
+                forceNewPass: true,
+              });
             }
           }
           const metaKey = cleanRouteKey ? `${cleanRouteKey}/metadata.json` : "metadata.json";
@@ -1943,7 +1946,10 @@ async function getSlotJSX(slotId, options = {}) {
             pageMeta.slotTags.some((t) => slotTagsToMatch.has(t))
           ) {
             const { revalidatePage } = await import("./cache-revalidate.js");
-            await revalidatePage("/" + cleanRouteKey, { onlyRefreshSlots: true });
+            await revalidatePage("/" + cleanRouteKey, {
+              onlyRefreshSlots: true,
+              forceNewPass: true,
+            });
           }
         } catch (e) {}
       }

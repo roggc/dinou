@@ -3231,6 +3231,7 @@ async function handleRequestInner(request, platformContext = {}, cspNonceHolder 
             entry._hasPrefetchedMeta = true;
             entry.hasMeta = Boolean(lMeta);
             entry.generatedAt = Number(lMeta?.generatedAt || 0);
+            entry.layoutSlotsGeneratedAt = Number(lMeta?.layoutSlotsGeneratedAt || lMeta?.generatedAt || 0);
             entry.layoutGeneratedAt = Number(lMeta?.layoutGeneratedAt || lMeta?.generatedAt || 0);
             entry.ownGeneratedAt = Number(lMeta?.ownGeneratedAt || lMeta?.layoutGeneratedAt || lMeta?.generatedAt || 0);
             entry.suspenseCount = Number(lMeta?.suspenseCount || 0);
@@ -3281,7 +3282,10 @@ async function handleRequestInner(request, platformContext = {}, cspNonceHolder 
                 Date.now() > entry.ownGeneratedAt + entry.revalidate * 1000;
               const layoutSlotFreshness =
                 !isLayoutTtlExpired && entry.slotTags.length > 0
-                  ? await inspectSlotsFreshness(entry.slotTags, entry.generatedAt)
+                  ? await inspectSlotsFreshness(
+                      entry.slotTags,
+                      entry.layoutSlotsGeneratedAt || entry.generatedAt
+                    )
                   : { hasExpired: false, hasNewer: false };
               const isLayoutSlotTtlExpired = layoutSlotFreshness.hasExpired;
               const isLayoutSlotNewer =
@@ -3334,6 +3338,7 @@ async function handleRequestInner(request, platformContext = {}, cspNonceHolder 
                     isLayoutTtlExpired &&
                     !isLayoutSlotNewer &&
                     !(isLayoutReq && isAncestorNewer),
+                  forceNewPass: Boolean(isLayoutSlotNewer),
                 });
                 const lMetaKey = entry.cleanLayoutKey
                   ? `${entry.cleanLayoutKey}/layout.metadata.json`
@@ -3595,7 +3600,7 @@ async function handleRequestInner(request, platformContext = {}, cspNonceHolder 
               }
               if (isSlotNewer && !isExpired) {
                 const { revalidatePage } = await import("./cache-revalidate.js");
-                await revalidatePage(cleanPath, { onlyRefreshSlots: true });
+                await revalidatePage(cleanPath, { onlyRefreshSlots: true, forceNewPass: true });
                 const refreshedCached = await storage.get(rscKey);
                 if (refreshedCached && refreshedCached.content) {
                   cached = refreshedCached;
@@ -4350,12 +4355,13 @@ async function handleRequestInner(request, platformContext = {}, cspNonceHolder 
                       } else if (lSlotTags.length > 0) {
                         const lSlotFresh = await inspectSlotsFreshness(
                           lSlotTags,
-                          lMeta.generatedAt || 0
+                          lMeta.layoutSlotsGeneratedAt || lMeta.generatedAt || 0
                         );
                         if (lSlotFresh.hasNewer) {
                           const { revalidateLayout } = await import("./cache-revalidate.js");
                           await revalidateLayout(entry.layoutRoutePath, {
                             onlyRefreshSlots: true,
+                            forceNewPass: true,
                           });
                           lMeta =
                             (await readMetaFromStorage(
@@ -5022,6 +5028,7 @@ async function handleRequestInner(request, platformContext = {}, cspNonceHolder 
             entry.hasMeta = Boolean(lMeta);
             entry.isDynamicConfig = Boolean(entry.isDynamicConfig);
             entry.generatedAt = Number(lMeta?.generatedAt || 0);
+            entry.layoutSlotsGeneratedAt = Number(lMeta?.layoutSlotsGeneratedAt || lMeta?.generatedAt || 0);
             entry.layoutGeneratedAt = Number(lMeta?.layoutGeneratedAt || lMeta?.generatedAt || 0);
             entry.ownGeneratedAt = Number(lMeta?.ownGeneratedAt || lMeta?.layoutGeneratedAt || lMeta?.generatedAt || 0);
             entry.revalidate = lMeta?.revalidate;
@@ -5060,7 +5067,10 @@ async function handleRequestInner(request, platformContext = {}, cspNonceHolder 
               Date.now() > entry.ownGeneratedAt + entry.revalidate * 1000;
             const layoutSlotFreshness =
               !isLayoutTtlExpired && entry.slotTags.length > 0
-                ? await inspectSlotsFreshness(entry.slotTags, entry.generatedAt)
+                ? await inspectSlotsFreshness(
+                    entry.slotTags,
+                    entry.layoutSlotsGeneratedAt || entry.generatedAt
+                  )
                 : { hasExpired: false, hasNewer: false };
             const isLayoutSlotTtlExpired = layoutSlotFreshness.hasExpired;
             const isLayoutSlotNewer = layoutSlotFreshness.hasNewer;
@@ -5109,6 +5119,7 @@ async function handleRequestInner(request, platformContext = {}, cspNonceHolder 
                   (isLayoutSlotNewer || (!isAncestorOwnNewer && isAncestorSlotOnlyNewer)),
                 onlyIfExpired:
                   !isLayoutEvictedStatic && isLayoutTtlExpired && !isLayoutSlotNewer && !isAncestorNewer,
+                forceNewPass: Boolean(isLayoutSlotNewer),
               });
               const refreshedMeta = await readMetaFromStorage(
                 storage,
@@ -5169,7 +5180,7 @@ async function handleRequestInner(request, platformContext = {}, cspNonceHolder 
           );
           if (pageSlotFreshness.hasNewer) {
             const { revalidatePage } = await import("./cache-revalidate.js");
-            await revalidatePage(reqPath, { onlyRefreshSlots: true });
+            await revalidatePage(reqPath, { onlyRefreshSlots: true, forceNewPass: true });
             const refreshedHtml =
               (await storage.get(htmlKey)) ||
               (isPprConfig
@@ -5916,7 +5927,7 @@ async function handleRequestInner(request, platformContext = {}, cspNonceHolder 
                           );
                           if (pSlotFresh.hasNewer) {
                             const { revalidatePage } = await import("./cache-revalidate.js");
-                            await revalidatePage(reqPath, { onlyRefreshSlots: true });
+                            await revalidatePage(reqPath, { onlyRefreshSlots: true, forceNewPass: true });
                             const refreshedPageShell = await readStorageArtifact(
                               storage,
                               shellPageKey,
@@ -6213,12 +6224,13 @@ async function handleRequestInner(request, platformContext = {}, cspNonceHolder 
                           if (mergedLSlotTags.length > 0) {
                             const lSlotFresh = await inspectSlotsFreshness(
                               mergedLSlotTags,
-                              lMeta.generatedAt || 0
+                              lMeta.layoutSlotsGeneratedAt || lMeta.generatedAt || 0
                             );
                             if (lSlotFresh.hasNewer) {
                               const { revalidateLayout } = await import("./cache-revalidate.js");
                               await revalidateLayout(entry.layoutRoutePath, {
                                 onlyRefreshSlots: true,
+                                forceNewPass: true,
                               });
                               effectiveLMeta =
                                 (await readMetaFromStorage(
