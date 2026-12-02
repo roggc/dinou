@@ -2,6 +2,7 @@ import path from "node:path";
 import {
   existsSync,
   mkdirSync,
+  rmSync,
   statSync,
   writeFileSync,
 } from "node:fs";
@@ -33,11 +34,42 @@ const ROOT_SETUP_FILENAMES = new Set([
   "dinou.setup.ts",
 ]);
 
+const PROD_CONFIG_PROMISES_SYM = Symbol.for("dinou.config.prodPromisesByCwd");
+const DEV_CONFIG_CACHE_SYM = Symbol.for("dinou.config.devCacheByCwd");
+const DEV_IMPORT_COUNTER_SYM = Symbol.for("dinou.config.devImportCounter");
+const CONFIG_LOAD_FAILED_SYM = Symbol.for("dinou.config.loadFailed");
+
 let dinouConfig = { plugins: [] };
-const dinouConfigPromisesByCwd = new Map();
-const devConfigCacheByCwd = new Map();
-let devImportCounter = 0;
+const dinouConfigPromisesByCwd =
+  typeof globalThis !== "undefined"
+    ? (globalThis[PROD_CONFIG_PROMISES_SYM] ||= new Map())
+    : new Map();
+const devConfigCacheByCwd =
+  typeof globalThis !== "undefined"
+    ? (globalThis[DEV_CONFIG_CACHE_SYM] ||= new Map())
+    : new Map();
+let localDevImportCounter = 0;
 const AUTO_LOADED_PROD_CONFIG = Symbol.for("dinou.autoLoadedProdConfig");
+
+function nextDevImportCounter() {
+  if (typeof globalThis !== "undefined") {
+    const next = Number(globalThis[DEV_IMPORT_COUNTER_SYM] || 0) + 1;
+    globalThis[DEV_IMPORT_COUNTER_SYM] = next;
+    return next;
+  }
+  return ++localDevImportCounter;
+}
+
+function createFailedFallbackConfig() {
+  const fallback = { plugins: [] };
+  try {
+    Object.defineProperty(fallback, CONFIG_LOAD_FAILED_SYM, {
+      value: true,
+      configurable: true,
+    });
+  } catch (e) {}
+  return fallback;
+}
 
 function resolveCwd(customCwd) {
   return path.resolve(
@@ -353,99 +385,133 @@ async function loadConfigFromDisk(cwd, isDev, configFile) {
   }
 
   const filename = path.basename(configFile);
-  try {
-    let loaded;
-    const prebuiltDist1 = path.resolve(
-      cwd,
-      ".dinou",
-      "dist1",
-      "dinou-server-bootstrap.mjs"
-    );
-    const esbuild = getLocalEsbuild(cwd);
-
-    if (!isDev && !esbuild && existsSync(prebuiltDist1)) {
-      loaded = await import(pathToFileURL(prebuiltDist1).href);
-    } else if (esbuild && typeof esbuild.build === "function") {
-      const outDir = path.resolve(cwd, ".dinou");
-      if (!existsSync(outDir)) {
-        mkdirSync(outDir, { recursive: true });
-      }
-      const bundledPath = path.resolve(outDir, "dinou.config.bundled.mjs");
-      const { esbuildTsconfigAliasesPlugin } = await import(
-        "./tsconfig-aliases.js"
+  const maxAttempts = isDev ? 2 : 1;
+  let lastErr = null;
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    let tempBundledPath = null;
+    try {
+      let loaded;
+      const prebuiltDist1 = path.resolve(
+        cwd,
+        ".dinou",
+        "dist1",
+        "dinou-server-bootstrap.mjs"
       );
-      await esbuild.build({
-        entryPoints: [configFile],
-        outfile: bundledPath,
-        bundle: true,
-        format: "esm",
-        platform: "node",
-        packages: "external",
-        jsx: "automatic",
-        sourcemap: "inline",
-        plugins: [
-          createEsbuildDinouConfigPlugin(cwd, outDir),
-          esbuildTsconfigAliasesPlugin({
-            projectRoot: cwd,
-            skipAssets: false,
-          }),
-        ],
-      });
-      const cacheBuster = isDev
-        ? `?t=${Date.now()}-${++devImportCounter}`
-        : "";
-      loaded = await import(pathToFileURL(bundledPath).href + cacheBuster);
-    } else if (!isDev && existsSync(prebuiltDist1)) {
-      loaded = await import(pathToFileURL(prebuiltDist1).href);
-    } else if (configFile.endsWith(".mjs")) {
-      const cacheBuster = isDev
-        ? `?t=${Date.now()}-${++devImportCounter}`
-        : "";
-      loaded = await import(pathToFileURL(configFile).href + cacheBuster);
-    } else {
-      const nodeReq =
-        typeof globalThis !== "undefined" &&
-        typeof globalThis.__dinou_require__ === "function"
-          ? globalThis.__dinou_require__
-          : typeof require === "function"
-            ? require
-            : null;
-      if (nodeReq && !isDev) {
-        try {
-          loaded = nodeReq(configFile);
-        } catch (e) {
-          loaded = await import(pathToFileURL(configFile).href);
+      const esbuild = getLocalEsbuild(cwd);
+
+      if (!isDev && !esbuild && existsSync(prebuiltDist1)) {
+        loaded = await import(pathToFileURL(prebuiltDist1).href);
+      } else if (esbuild && typeof esbuild.build === "function") {
+        const outDir = path.resolve(cwd, ".dinou");
+        if (!existsSync(outDir)) {
+          mkdirSync(outDir, { recursive: true });
         }
-      } else {
+        const pid = typeof process !== "undefined" && process.pid ? process.pid : 0;
+        const seq = nextDevImportCounter();
+        tempBundledPath = path.resolve(
+          outDir,
+          `dinou.config.bundled.${pid}.${Date.now()}-${seq}.mjs`
+        );
+        const { esbuildTsconfigAliasesPlugin } = await import(
+          "./tsconfig-aliases.js"
+        );
+        await esbuild.build({
+          entryPoints: [configFile],
+          outfile: tempBundledPath,
+          bundle: true,
+          format: "esm",
+          platform: "node",
+          packages: "external",
+          jsx: "automatic",
+          sourcemap: "inline",
+          plugins: [
+            createEsbuildDinouConfigPlugin(cwd, outDir),
+            esbuildTsconfigAliasesPlugin({
+              projectRoot: cwd,
+              skipAssets: false,
+            }),
+          ],
+        });
+        loaded = await import(pathToFileURL(tempBundledPath).href);
+      } else if (!isDev && existsSync(prebuiltDist1)) {
+        loaded = await import(pathToFileURL(prebuiltDist1).href);
+      } else if (configFile.endsWith(".mjs")) {
         const cacheBuster = isDev
-          ? `?t=${Date.now()}-${++devImportCounter}`
+          ? `?t=${Date.now()}-${nextDevImportCounter()}`
           : "";
         loaded = await import(pathToFileURL(configFile).href + cacheBuster);
+      } else {
+        const nodeReq =
+          typeof globalThis !== "undefined" &&
+          typeof globalThis.__dinou_require__ === "function"
+            ? globalThis.__dinou_require__
+            : typeof require === "function"
+              ? require
+              : null;
+        if (nodeReq && !isDev) {
+          try {
+            loaded = nodeReq(configFile);
+          } catch (e) {
+            loaded = await import(pathToFileURL(configFile).href);
+          }
+        } else {
+          const cacheBuster = isDev
+            ? `?t=${Date.now()}-${nextDevImportCounter()}`
+            : "";
+          loaded = await import(pathToFileURL(configFile).href + cacheBuster);
+        }
       }
-    }
 
-    const cfg =
-      loaded && loaded.default ? loaded.default : loaded || { plugins: [] };
-    dinouConfig = cfg;
-    if (!isDev && typeof globalThis !== "undefined") {
-      if (cfg && typeof cfg === "object") {
+      if (
+        isDev &&
+        attempt + 1 < maxAttempts &&
+        loaded &&
+        typeof loaded === "object" &&
+        Object.keys(loaded).length === 0
+      ) {
+        let srcSize = 0;
         try {
-          Object.defineProperty(cfg, AUTO_LOADED_PROD_CONFIG, {
-            value: true,
-            configurable: true,
-          });
+          srcSize = statSync(configFile).size;
+        } catch (e) {}
+        if (srcSize === 0) {
+          await new Promise((r) => setTimeout(r, 40));
+          continue;
+        }
+      }
+
+      const cfg =
+        loaded && loaded.default ? loaded.default : loaded || { plugins: [] };
+      dinouConfig = cfg;
+      if (!isDev && typeof globalThis !== "undefined") {
+        if (cfg && typeof cfg === "object") {
+          try {
+            Object.defineProperty(cfg, AUTO_LOADED_PROD_CONFIG, {
+              value: true,
+              configurable: true,
+            });
+          } catch (e) {}
+        }
+        globalThis.__DINOU_CONFIG__ = cfg;
+        globalThis.__DINOU_CONFIG_CWD__ = cwd;
+      }
+      return cfg;
+    } catch (err) {
+      lastErr = err;
+      if (attempt + 1 < maxAttempts) {
+        await new Promise((r) => setTimeout(r, 40));
+      }
+    } finally {
+      if (tempBundledPath) {
+        try {
+          rmSync(tempBundledPath, { force: true });
         } catch (e) {}
       }
-      globalThis.__DINOU_CONFIG__ = cfg;
-      globalThis.__DINOU_CONFIG_CWD__ = cwd;
     }
-    return cfg;
-  } catch (err) {
-    console.error(`[Dinou] Error loading ${filename}:`, err);
-    const fallback = { plugins: [] };
-    dinouConfig = fallback;
-    return fallback;
   }
+  console.error(`[Dinou] Error loading ${filename}:`, lastErr);
+  const fallback = createFailedFallbackConfig();
+  dinouConfig = fallback;
+  return fallback;
 }
 
 async function getDinouConfig(customCwd) {
@@ -481,34 +547,55 @@ async function getDinouConfig(customCwd) {
   if (isDev) {
     const configFile = findDinouConfigFile(cwd);
     let mtimeMs = 0;
+    let size = -1;
     if (configFile) {
       try {
-        mtimeMs = statSync(configFile).mtimeMs;
+        const st = statSync(configFile);
+        mtimeMs = st.mtimeMs;
+        size = st.size;
       } catch (e) {}
     }
     const cachedDev = devConfigCacheByCwd.get(cwd);
     if (
       cachedDev &&
       cachedDev.filePath === configFile &&
-      cachedDev.mtimeMs === mtimeMs
+      cachedDev.mtimeMs === mtimeMs &&
+      cachedDev.size === size
     ) {
       if (cachedDev.promise) return cachedDev.promise;
       dinouConfig = cachedDev.config;
       return cachedDev.config;
     }
 
-    const devPromise = loadConfigFromDisk(cwd, true, configFile).then((cfg) => {
-      devConfigCacheByCwd.set(cwd, {
-        filePath: configFile,
-        mtimeMs,
-        config: cfg,
-        promise: null,
+    const devPromise = loadConfigFromDisk(cwd, true, configFile)
+      .then((cfg) => {
+        const current = devConfigCacheByCwd.get(cwd);
+        if (current && current.promise === devPromise) {
+          if ((cfg && cfg[CONFIG_LOAD_FAILED_SYM]) || (configFile && size === 0)) {
+            devConfigCacheByCwd.delete(cwd);
+          } else {
+            devConfigCacheByCwd.set(cwd, {
+              filePath: configFile,
+              mtimeMs,
+              size,
+              config: cfg,
+              promise: null,
+            });
+          }
+        }
+        return cfg;
+      })
+      .catch((err) => {
+        const current = devConfigCacheByCwd.get(cwd);
+        if (current && current.promise === devPromise) {
+          devConfigCacheByCwd.delete(cwd);
+        }
+        throw err;
       });
-      return cfg;
-    });
     devConfigCacheByCwd.set(cwd, {
       filePath: configFile,
       mtimeMs,
+      size,
       config: null,
       promise: devPromise,
     });
@@ -516,7 +603,12 @@ async function getDinouConfig(customCwd) {
   }
 
   const configFile = findDinouConfigFile(cwd);
-  const loadPromise = loadConfigFromDisk(cwd, false, configFile);
+  const loadPromise = loadConfigFromDisk(cwd, false, configFile).then((cfg) => {
+    if (cfg && cfg[CONFIG_LOAD_FAILED_SYM] && dinouConfigPromisesByCwd.get(cwd) === loadPromise) {
+      dinouConfigPromisesByCwd.delete(cwd);
+    }
+    return cfg;
+  });
   dinouConfigPromisesByCwd.set(cwd, loadPromise);
   return loadPromise;
 }

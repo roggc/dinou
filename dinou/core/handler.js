@@ -4017,7 +4017,17 @@ async function handleRequestInner(request, platformContext = {}, cspNonceHolder 
               const pMetaKey = cleanRel ? `${cleanRel}/metadata.json` : "metadata.json";
               const pRscBaseKey = cleanRel ? `${cleanRel}/page.rsc` : "page.rsc";
               const pMeta = await readMetaFromStorage(storage, pMetaKey, pRscBaseKey, platformContext, request.url);
-              if (pMeta && Array.isArray(pMeta.slotTags) && pMeta.slotTags.length > 0) {
+              const pReval =
+                pMeta?.pageRevalidate !== undefined && pMeta?.pageRevalidate !== null
+                  ? pMeta.pageRevalidate
+                  : pMeta?.revalidate;
+              const pGen = Number(pMeta?.pageGeneratedAt || pMeta?.generatedAt || 0);
+              const isPprPageExpired =
+                typeof pReval === "number" &&
+                pReval >= 1 &&
+                pGen > 0 &&
+                Date.now() > pGen + pReval * 1000;
+              if (!isPprPageExpired && pMeta && Array.isArray(pMeta.slotTags) && pMeta.slotTags.length > 0) {
                 const isPprPageSlotExpired = await hasExpiredSlots(pMeta.slotTags);
                 if (isPprPageSlotExpired) {
                   const slotRevalKey = `slot:${reqPath}`;
@@ -5429,26 +5439,6 @@ async function handleRequestInner(request, platformContext = {}, cspNonceHolder 
           platformContext.ctx.waitUntil(layoutSlotsChainPromise);
         }
       }
-      if (!isHeadRequest && isPageSlotTtlExpired) {
-        try {
-          const slotRevalKey = `slot:${reqPath}`;
-          const slotRevalPromise = (async () => {
-            if (regenerating.has(slotRevalKey) || regenerating.has(reqPath)) return;
-            regenerating.add(slotRevalKey);
-            try {
-              const { revalidatePage } = await import("./cache-revalidate.js");
-              await revalidatePage(reqPath, { onlyRefreshSlots: true });
-            } catch (slotTtlErr) {
-              console.error(`❌ [Slot ISR] Error refreshing slots for ${reqPath}:`, slotTtlErr);
-            } finally {
-              regenerating.delete(slotRevalKey);
-            }
-          })();
-          if (platformContext && platformContext.ctx && typeof platformContext.ctx.waitUntil === "function") {
-            platformContext.ctx.waitUntil(slotRevalPromise);
-          }
-        } catch (slotTtlErr) {}
-      }
       const metadata = cachedItem.metadata || {};
       const { generatedAt } = metadata;
       const pageOwnRevalidate =
@@ -5460,8 +5450,33 @@ async function handleRequestInner(request, platformContext = {}, cspNonceHolder 
         typeof pageOwnRevalidate === "number" &&
         pageOwnRevalidate >= 1 &&
         Date.now() > (pageOwnGeneratedAt || 0) + pageOwnRevalidate * 1000;
+      const pageSlotRevalKey = `slot:${reqPath}`;
 
-      if (!isHeadRequest && isExpired && !regenerating.has(reqPath)) {
+      // Only trigger surgical slot-only SWR when the page itself is NOT expired;
+      // when both page and slot expire together, run a single full page revalidation
+      // so two back-to-back commits (T0 -> T1 -> T2) never clobber page._old.rsc (T0)
+      // while the browser is hydrating T0 (which would cause React #418).
+      if (!isHeadRequest && isPageSlotTtlExpired && !isExpired) {
+        try {
+          const slotRevalPromise = (async () => {
+            if (regenerating.has(pageSlotRevalKey) || regenerating.has(reqPath)) return;
+            regenerating.add(pageSlotRevalKey);
+            try {
+              const { revalidatePage } = await import("./cache-revalidate.js");
+              await revalidatePage(reqPath, { onlyRefreshSlots: true });
+            } catch (slotTtlErr) {
+              console.error(`❌ [Slot ISR] Error refreshing slots for ${reqPath}:`, slotTtlErr);
+            } finally {
+              regenerating.delete(pageSlotRevalKey);
+            }
+          })();
+          if (platformContext && platformContext.ctx && typeof platformContext.ctx.waitUntil === "function") {
+            platformContext.ctx.waitUntil(slotRevalPromise);
+          }
+        } catch (slotTtlErr) {}
+      }
+
+      if (!isHeadRequest && isExpired && !regenerating.has(reqPath) && !regenerating.has(pageSlotRevalKey)) {
         // Trigger background revalidation on Edge!
         regenerating.add(reqPath);
         const revalPromise = (async () => {
