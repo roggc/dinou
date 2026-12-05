@@ -17,7 +17,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     - Keep dynamic SSR (`revalidate = 0` / implicit dynamic bailout), PPR streaming (`window.__DINOU_USE_STATIC__ === false`), and soft client navigations (`<Link>` / `router.push()`) 100% streaming and untouched.
     - Make `bufferStaticExportResponse(res)` idempotent (`if (res && res.__dinouBuffered) return res;`) to prevent double-buffering while preserving full compatibility with `export-static` verification contracts.
     - Widen `INITIAL_HYDRATION_RETRY_DELAYS` from `[60, 180, 450]` to `[60, 180, 450, 1000, 2000]` (~3.7 s across 5 attempts, still cancelling immediately on page unload).
-  - Verified via behavioral + parity unit tests in `tests/unit/dev-config-and-slot-swr-race.test.mjs` (`7/7` PASS), `scripts/verify-public-static-assets-ci.mjs` (PASSED), `scripts/verify-api-reference-fixes-1-ci.mjs` (`6/6` PASSED), `tests/unit/router-ux-contracts.test.mjs` + `tests/unit/api-reference-navigation.test.mjs` (`14/14` PASS), and full GitHub Actions multi-OS / multi-runtime / multi-bundler / multi-browser E2E matrix (all green).
 
 ## [10.0.11] - 2026-12-02
 
