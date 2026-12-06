@@ -1974,6 +1974,8 @@ async function doRebuildBatch(changesMap) {
     let hasCssChanges = false;
     let hasNonCssChanges = false;
     const clientRebuildPromises = [];
+    const clientFilesToNotify = [];
+    let needsStyleRefresh = false;
 
     for (const [absFilePath, eventType] of changesMap) {
       if (eventType === "addDir") {
@@ -2135,17 +2137,17 @@ async function doRebuildBatch(changesMap) {
         needsClientBundlerRestart = true;
       }
 
-      if (clientBundlerHandle?.notifyFileChanged && isClientRelevant) {
-        clientRebuildPromises.push(clientBundlerHandle.notifyFileChanged(absFilePath));
+      if (isClientRelevant) {
+        clientFilesToNotify.push(absFilePath);
       } else if (isJsTsSource && isPageRoute) {
         if (clientBundlerHandle?.refreshStyles) {
-          clientRebuildPromises.push(clientBundlerHandle.refreshStyles());
-        } else if (clientBundlerHandle?.notifyFileChanged) {
-          clientRebuildPromises.push(clientBundlerHandle.notifyFileChanged(absFilePath));
+          needsStyleRefresh = true;
+        } else {
+          clientFilesToNotify.push(absFilePath);
         }
       }
       if (isAssetFile && clientBundlerHandle?.refreshStyles) {
-        clientRebuildPromises.push(clientBundlerHandle.refreshStyles());
+        needsStyleRefresh = true;
       }
 
       if (isClientFile || cssModuleClassesChanged || isAssetFile) {
@@ -2153,6 +2155,29 @@ async function doRebuildBatch(changesMap) {
       }
       if (isServerFile || cssModuleClassesChanged || isAssetFile || (!isClientFile && !isCssFile)) {
         hasServerChanges = true;
+      }
+    }
+
+    // For Esbuild/Rollup, `restart()` recreates the bundler and compiles all files
+    // fresh from disk, so firing incremental notifications before `restart()` would
+    // just race against context disposal. Webpack's `restart()` awaits its watch
+    // compiler, so Webpack still needs the per-file invalidation notifications.
+    const willRecreateClientBundler =
+      needsClientBundlerRestart && Boolean(clientBundlerHandle?.restart) && !isWebpackBuild;
+    if (!willRecreateClientBundler) {
+      if (clientFilesToNotify.length > 0) {
+        if (clientBundlerHandle?.notifyFilesChanged) {
+          clientRebuildPromises.push(
+            clientBundlerHandle.notifyFilesChanged(clientFilesToNotify)
+          );
+        } else if (clientBundlerHandle?.notifyFileChanged) {
+          for (const fp of clientFilesToNotify) {
+            clientRebuildPromises.push(clientBundlerHandle.notifyFileChanged(fp));
+          }
+        }
+      }
+      if (needsStyleRefresh && clientBundlerHandle?.refreshStyles) {
+        clientRebuildPromises.push(clientBundlerHandle.refreshStyles());
       }
     }
 

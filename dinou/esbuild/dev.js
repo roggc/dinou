@@ -247,67 +247,172 @@ export async function startEsbuildDev(options = {}) {
   await createEsbuildContext(true);
   const clientBuild = Date.now() - tClientBuild0;
 
+  // Serialized context mutex & batched rebuild queue:
+  // esbuild's `ctx.rebuild()` coalesces concurrent calls onto an already-running
+  // build instead of running a fresh pass. Without serialization, if file B
+  // finishes `transformToDisk()` while a rebuild started for file A is still in
+  // flight, calling `ctx.rebuild()` directly silently returns file A's stale
+  // bundle and drops file B's update. Queueing pending paths and running one
+  // SWC + esbuild pass at a time guarantees every notified file is transformed to
+  // `.dinou/swc/` before the `ctx.rebuild()` pass that resolves its caller starts,
+  // and keeps `ensureActiveRoute()`, `restart()`, and `close()` from racing with
+  // an in-flight rebuild.
+  let contextLockChain = Promise.resolve();
+  function withContextLock(task) {
+    const run = contextLockChain.then(task, task);
+    contextLockChain = run.then(
+      () => undefined,
+      () => undefined
+    );
+    return run;
+  }
+
+  const pendingChangedFiles = new Set();
+  let pendingWaiters = [];
+  let rebuildQueuePromise = null;
+  let isClosed = false;
+
+  async function drainRebuildQueue() {
+    // Yield one microtask so synchronous same-tick calls to notifyFileChanged(a),
+    // notifyFileChanged(b) coalesce into a single SWC + esbuild rebuild pass.
+    await Promise.resolve();
+    let lastResult;
+    try {
+      while (!isClosed && pendingChangedFiles.size > 0) {
+        lastResult = await withContextLock(async () => {
+          if (isClosed || pendingChangedFiles.size === 0) {
+            return lastResult;
+          }
+          const batchFiles = Array.from(pendingChangedFiles);
+          pendingChangedFiles.clear();
+          const batchWaiters = pendingWaiters;
+          pendingWaiters = [];
+
+          let batchResult;
+          try {
+            const jsTsFiles = batchFiles.filter((fp) => /\.[jt]sx?$/i.test(fp));
+            let swcMirrors = [];
+            if (jsTsFiles.length > 0) {
+              const tSwc0 = Date.now();
+              swcMirrors = await Promise.all(
+                jsTsFiles.map((fp) =>
+                  transformToDisk(fp, process.cwd()).catch((err) => {
+                    console.error("❌ [Esbuild Dev] SWC transform error:", err);
+                    return null;
+                  })
+                )
+              );
+              globalThis.__DINOU_SWC_TIME__ = Date.now() - tSwc0;
+              globalThis.__DINOU_SWC_COUNT__ = jsTsFiles.length;
+            }
+
+            // Populate changedIds right before currentCtx.rebuild() so an earlier
+            // build's `changedIds.clear()` can never erase IDs belonging to this batch.
+            for (const fp of batchFiles) {
+              changedIds.add(normKey(fp));
+            }
+            for (const mirrorPath of swcMirrors) {
+              if (mirrorPath) {
+                changedIds.add(normKey(mirrorPath));
+              }
+            }
+
+            if (currentCtx && !isClosed) {
+              const t0 = Date.now();
+              batchResult = await currentCtx
+                .rebuild()
+                .then((result) => {
+                  globalThis.__ESBUILD_CORE_TIME__ = Date.now() - t0;
+                  return result;
+                })
+                .catch((err) => {
+                  console.error("❌ [Esbuild Dev] Rebuild error:", err);
+                  return undefined;
+                });
+            }
+          } finally {
+            for (const resolve of batchWaiters) {
+              resolve(batchResult);
+            }
+          }
+          return batchResult;
+        });
+      }
+    } finally {
+      if (isClosed && pendingWaiters.length > 0) {
+        const leftover = pendingWaiters;
+        pendingWaiters = [];
+        pendingChangedFiles.clear();
+        for (const resolve of leftover) {
+          resolve(undefined);
+        }
+      }
+      rebuildQueuePromise = null;
+      if (!isClosed && pendingChangedFiles.size > 0) {
+        rebuildQueuePromise = drainRebuildQueue();
+      }
+    }
+    return lastResult;
+  }
+
+  function notifyFilesChanged(filePaths) {
+    if (isClosed) return Promise.resolve();
+    const list = Array.isArray(filePaths) ? filePaths : [filePaths];
+    let added = false;
+    for (const fp of list) {
+      if (fp) {
+        pendingChangedFiles.add(fp);
+        added = true;
+      }
+    }
+    if (!added) {
+      return Promise.resolve();
+    }
+    return new Promise((resolve) => {
+      pendingWaiters.push(resolve);
+      if (!rebuildQueuePromise) {
+        rebuildQueuePromise = drainRebuildQueue();
+      }
+    });
+  }
+
   return {
     broadcast: (msg) => {
       hmrEngine.value?.broadcastMessage?.(msg);
     },
     ensureActiveRoute: async (routeOrChunk) => {
-      if (!currentCtx || !routeOrChunk) return false;
+      if (isClosed || !currentCtx || !routeOrChunk) return false;
       // Ignore route paths (e.g. "/test-dev"). Esbuild compiles entrypoints eagerly.
       if (typeof routeOrChunk === "string" && (routeOrChunk.startsWith("/") || routeOrChunk.startsWith("\\"))) {
         return true;
       }
       const clean = routeOrChunk.replace(/^\//, "").replace(/\.js$/, "");
-      const mem = globalThis.__DINOU_MEM_FILES__;
-      if (
-        mem?.has(clean) ||
-        mem?.has(`${clean}.js`) ||
-        mem?.has(`/${clean}.js`) ||
-        mem?.has(`/${clean}`)
-      ) {
-        return true;
-      }
-      try {
-        await updateEntriesAndComponents();
-        await currentCtx.rebuild();
+      const hasChunk = () => {
+        const mem = globalThis.__DINOU_MEM_FILES__;
         return Boolean(
           mem?.has(clean) ||
           mem?.has(`${clean}.js`) ||
           mem?.has(`/${clean}.js`) ||
           mem?.has(`/${clean}`)
         );
-      } catch (e) {
-        return false;
+      };
+      if (hasChunk()) {
+        return true;
       }
-    },
-    notifyFileChanged: async (filePath) => {
-      if (filePath) {
-        const norm = normKey(filePath);
-        changedIds.add(norm);
-
-        // Fast disk-backed SWC compilation of the modified file
-        if (/\.[jt]sx?$/i.test(filePath)) {
-          const tSwc0 = Date.now();
-          const mirrorPath = await transformToDisk(filePath, process.cwd());
-          globalThis.__DINOU_SWC_TIME__ = Date.now() - tSwc0;
-          globalThis.__DINOU_SWC_COUNT__ = 1;
-          if (mirrorPath) {
-            changedIds.add(normKey(mirrorPath));
-          }
+      return withContextLock(async () => {
+        if (isClosed || !currentCtx) return false;
+        if (hasChunk()) return true;
+        try {
+          await updateEntriesAndComponents();
+          await currentCtx.rebuild();
+          return hasChunk();
+        } catch (e) {
+          return false;
         }
-
-        if (currentCtx) {
-          const t0 = Date.now();
-          return currentCtx.rebuild().then((result) => {
-            globalThis.__ESBUILD_CORE_TIME__ = Date.now() - t0;
-            return result;
-          }).catch((err) => {
-            console.error("❌ [Esbuild Dev] Rebuild error:", err);
-          });
-        }
-      }
-      return Promise.resolve();
+      });
     },
+    notifyFilesChanged,
+    notifyFileChanged: (filePath) => notifyFilesChanged(filePath ? [filePath] : []),
     refreshStyles: async () => {
       if (typeof cssRefreshRef.refresh === "function") {
         try {
@@ -320,16 +425,25 @@ export async function startEsbuildDev(options = {}) {
     },
     restart: async () => {
       console.log("⚡ [Esbuild Dev] Recreating client bundle due to directive change...");
-      await updateEntriesAndComponents();
-      await createEsbuildContext(true);
+      await withContextLock(async () => {
+        if (isClosed) return;
+        await updateEntriesAndComponents();
+        await createEsbuildContext(true);
+      });
     },
     close: async () => {
-      try {
-        if (currentCtx) await currentCtx.dispose();
-        if (hmrEngine.value?.server?.close) {
-          try { hmrEngine.value.server.close(); } catch (e) {}
-        }
-      } catch (e) {}
+      isClosed = true;
+      await withContextLock(async () => {
+        try {
+          if (currentCtx) {
+            await currentCtx.dispose();
+            currentCtx = null;
+          }
+          if (hmrEngine.value?.server?.close) {
+            try { hmrEngine.value.server.close(); } catch (e) {}
+          }
+        } catch (e) {}
+      });
     },
     timings: {
       clientEntriesBabel,
