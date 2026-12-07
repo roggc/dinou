@@ -32,6 +32,7 @@ import manifestGeneratorPlugin from "./rollup-plugins/manifest-generator-plugin.
 import rollupMemoryPlugin from "./rollup-plugins/rollup-plugin-memory.js";
 import rollupSwcPlugin from "./rollup-plugins/rollup-plugin-swc.js";
 import { generateRouteTypes } from "../core/generate-route-types.js";
+import { syncGeneratedLayoutsModule } from "../core/discover-layouts.js";
 import { rollupContextualDinouPlugin } from "../core/resolve-contextual-dinou.js";
 import { getDinouConfig } from "../core/load-dinou-config.js";
 import {
@@ -90,6 +91,9 @@ export default async function () {
   );
   try {
     generateRouteTypes(process.cwd());
+  } catch (e) {}
+  try {
+    syncGeneratedLayoutsModule(process.cwd());
   } catch (e) {}
   const delModule = await import("#rollup-plugin-delete");
   const del = delModule?.default || delModule;
@@ -382,10 +386,14 @@ export default async function () {
             `^${escapeRe(cwdNorm)}[\\\\/]${escapeRe(dirName)}(?:[\\\\/]|$)`,
             process.platform === "win32" ? "i" : ""
           );
+        const dinouExcludeRe = new RegExp(
+          `^${escapeRe(cwdNorm)}[\\\\/]\\.dinou[\\\\/](?!routes(?:$|[\\\\/]dinou-layouts\\.js$))`,
+          process.platform === "win32" ? "i" : ""
+        );
         return [
           /[\\/]node_modules[\\/]/,
           makeLocalDirRe(".git"),
-          makeLocalDirRe(".dinou"),
+          dinouExcludeRe,
           makeLocalDirRe("test-results"),
           makeLocalDirRe("playwright-report"),
           "**/node_modules/**",

@@ -47,6 +47,7 @@ import {
 } from "../core/scan-dependency-components.js";
 import { useClientRegex } from "../constants.js";
 import { generateRouteTypes } from "../core/generate-route-types.js";
+import { syncGeneratedLayoutsModule } from "../core/discover-layouts.js";
 import {
   createWebpackUnderscoreDirExclude,
   webpackContextualDinouPlugin,
@@ -107,6 +108,9 @@ export default async () => {
   );
   try {
     generateRouteTypes(process.cwd());
+  } catch (e) {}
+  try {
+    syncGeneratedLayoutsModule(process.cwd());
   } catch (e) {}
   const outputDir = path.resolve(process.cwd(), outputDirectory);
 
@@ -767,7 +771,10 @@ export default async () => {
         "**/.git/**",
         "**/.dinou/node-dev/**",
         "**/.dinou/dist2/**",
-        "**/.dinou/routes/**",
+        "**/.dinou/routes/dinou.js",
+        "**/.dinou/routes/dinou.d.ts",
+        "**/.dinou/routes/**/dinou.js",
+        "**/.dinou/routes/**/dinou.d.ts",
         "**/.dinou/types/**",
         ...outputDirs.map((dir) => `${dir}/**`),
       ],

@@ -247,7 +247,10 @@ async function renderSingleLayoutLevel(entry, options = {}) {
 
     for (const [slotName, slotValue] of Object.entries(slots)) {
       let updatedSlotElement;
-      const slotFilePath = slotValue?.slotPath || slotValue?.props?.__modulePath;
+      const slotFilePath =
+        slotValue?.slotPath ||
+        slotValue?.__modulePath ||
+        slotValue?.props?.__modulePath;
       const slotParams = slotValue?.slotParams || slotValue?.props?.params || dParams || {};
       const prevSlotIdCount = layoutSegmentStore.idCount;
       const prevSlotHoleCount = layoutSegmentStore.holeCount;
@@ -259,7 +262,6 @@ async function renderSingleLayoutLevel(entry, options = {}) {
           elementToRender = React.createElement(Slot, {
             params: slotParams,
             key: slotName,
-            __modulePath: slotValue.slotPath,
           });
         } else {
           elementToRender = slotValue;
@@ -723,7 +725,10 @@ async function spliceSingleLayoutOwnHoles(entry, storage, options = {}) {
   const rawSlots = {};
 
   for (const [slotName, slotValue] of Object.entries(slots)) {
-    const slotFilePath = slotValue?.slotPath || slotValue?.props?.__modulePath;
+    const slotFilePath =
+      slotValue?.slotPath ||
+      slotValue?.__modulePath ||
+      slotValue?.props?.__modulePath;
     const slotParams = slotValue?.slotParams || slotValue?.props?.params || dParams || {};
     if (slotValue && slotValue.slotPath) {
       const slotModule = await importModule(slotValue.slotPath);
@@ -769,7 +774,6 @@ async function spliceSingleLayoutOwnHoles(entry, storage, options = {}) {
       rawSlots[slotName] = React.createElement(SafeParallelSlot, {
         params: slotParams,
         key: slotName,
-        __modulePath: slotValue.slotPath,
       });
     } else {
       rawSlots[slotName] = slotValue;

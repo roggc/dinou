@@ -1232,7 +1232,10 @@ async function buildStaticPages(onProgress = null) {
               const updatedSlots = {};
               for (const [slotName, slotValue] of Object.entries(slots)) {
                 let updatedSlotElement;
-                const slotFilePath = slotValue?.slotPath || slotValue?.props?.__modulePath;
+                const slotFilePath =
+                  slotValue?.slotPath ||
+                  slotValue?.__modulePath ||
+                  slotValue?.props?.__modulePath;
                 const slotParams = slotValue?.slotParams || slotValue?.props?.params || {};
 
                 try {
@@ -1243,7 +1246,6 @@ async function buildStaticPages(onProgress = null) {
                     elementToRender = React.createElement(Slot, {
                       params: slotParams,
                       key: slotName,
-                      __modulePath: slotValue.slotPath,
                     });
                   } else {
                     elementToRender = {
@@ -1640,7 +1642,10 @@ async function buildStaticPage(reqPath, isDynamic = null) {
               const updatedSlots = {};
               for (const [slotName, slotValue] of Object.entries(slots)) {
                 let updatedSlotElement;
-                const slotFilePath = slotValue?.slotPath || slotValue?.props?.__modulePath;
+                const slotFilePath =
+                  slotValue?.slotPath ||
+                  slotValue?.__modulePath ||
+                  slotValue?.props?.__modulePath;
                 const slotParams = slotValue?.slotParams || slotValue?.props?.params || {};
 
                 try {
@@ -1651,7 +1656,6 @@ async function buildStaticPage(reqPath, isDynamic = null) {
                     elementToRender = React.createElement(Slot, {
                       params: slotParams,
                       key: slotName,
-                      __modulePath: slotValue.slotPath,
                     });
                   } else {
                     elementToRender = {

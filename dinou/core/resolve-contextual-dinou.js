@@ -3,6 +3,12 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { getAliasCandidatePaths } from "./tsconfig-aliases.js";
+import {
+  getGeneratedLayoutsModulePath,
+  syncGeneratedLayoutsModule,
+} from "./discover-layouts.js";
+
+const GENERATED_LAYOUTS_SPECIFIER = "dinou/generated-layouts";
 
 const CONTEXTUAL_DINOU_FILTER = /^\.\.?[\\/](?:.*[\\/])?dinou(?:\.js)?(?:[?#].*)?$/;
 const UNDERSCORE_SEGMENT_HINT_RE = /(?:^|[\\/])_[^\\/]+(?:[\\/]|$)/;
@@ -42,6 +48,28 @@ export function resolveEjectedDinouSpecifier(
 
   const candidate = path.join(ejectedRoot, relTarget);
   return fs.existsSync(candidate) ? candidate : null;
+}
+
+/**
+ * Resolves the virtual/alias specifier `"dinou/generated-layouts"` to
+ * `<projectRoot>/.dinou/routes/dinou-layouts.js`, ensuring the file exists on
+ * disk so Esbuild, Rollup, and Webpack share the exact same client import path
+ * in both `dev` and `prod` (ejected or `node_modules`).
+ */
+export function resolveGeneratedLayoutsSpecifier(
+  specifier,
+  projectRoot = process.cwd()
+) {
+  if (!specifier || typeof specifier !== "string") return null;
+  const cleanSpec = specifier.split("?")[0].split("#")[0];
+  if (cleanSpec !== GENERATED_LAYOUTS_SPECIFIER) return null;
+  const targetPath = getGeneratedLayoutsModulePath(projectRoot);
+  if (!fs.existsSync(targetPath)) {
+    try {
+      syncGeneratedLayoutsModule(projectRoot, fs);
+    } catch (e) {}
+  }
+  return targetPath;
 }
 
 /**
@@ -392,6 +420,13 @@ export function esbuildContextualDinouPlugin({
         if (forbidden) {
           return { errors: [{ text: forbidden }] };
         }
+        const generatedLayouts = resolveGeneratedLayoutsSpecifier(
+          args.path,
+          projectRoot
+        );
+        if (generatedLayouts) {
+          return { path: generatedLayouts };
+        }
         const ejectedResolved = resolveEjectedDinouSpecifier(
           args.path,
           projectRoot
@@ -447,6 +482,13 @@ export function rollupContextualDinouPlugin({
           if (resolved) return resolved;
         }
       }
+      const generatedLayouts = resolveGeneratedLayoutsSpecifier(
+        source,
+        projectRoot
+      );
+      if (generatedLayouts) {
+        return generatedLayouts;
+      }
       const ejectedResolved = resolveEjectedDinouSpecifier(source, projectRoot);
       if (ejectedResolved) {
         return ejectedResolved;
@@ -482,6 +524,14 @@ export function webpackContextualDinouPlugin({
               if (forbidden) {
                 return callback(new Error(forbidden));
               }
+              const generatedLayouts = resolveGeneratedLayoutsSpecifier(
+                resolveData.request,
+                projectRoot
+              );
+              if (generatedLayouts) {
+                resolveData.request = generatedLayouts;
+                return callback();
+              }
               const ejectedResolved = resolveEjectedDinouSpecifier(
                 resolveData.request,
                 projectRoot
@@ -516,6 +566,7 @@ export default {
   filterEscapedClientManifest,
   checkForbiddenUnderscoreImport,
   resolveEjectedDinouSpecifier,
+  resolveGeneratedLayoutsSpecifier,
   resolveContextualDinouImport,
   esbuildContextualDinouPlugin,
   rollupContextualDinouPlugin,

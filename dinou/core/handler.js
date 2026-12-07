@@ -9,6 +9,8 @@ import { PassThrough, Readable } from "node:stream";
 
 const FormData = globalThis.FormData;
 const Blob = globalThis.Blob;
+const DINOU_RAW_BODY = Symbol.for("dinou.rawResponseBody");
+const DINOU_RAW_BUFFER = Symbol.for("dinou.storageRawBuffer");
 
 const isWebpack = process.env.DINOU_BUILD_TOOL === "webpack";
 const isDevelopment =
@@ -54,6 +56,13 @@ import {
   resolveCspNonce,
   applyCspNonceToHtmlResponse,
 } from "./csp-nonce.js";
+import {
+  safeJsonForInlineScript,
+  formatRscPushScript,
+  formatRscDoneScript,
+  stripInlineRscFromHtmlString,
+  injectInlineRscIntoHtmlString,
+} from "./inline-rsc.js";
 import {
   getStorageAdapter,
   setStorageAdapter,
@@ -176,14 +185,6 @@ if (
       }
     }
   }
-}
-
-function safeJsonForInlineScript(str) {
-  return JSON.stringify(str)
-    .replace(/</g, "\\u003c")
-    .replace(/>/g, "\\u003e")
-    .replace(/\u2028/g, "\\u2028")
-    .replace(/\u2029/g, "\\u2029");
 }
 
 function toAsciiHeaderJson(value) {
@@ -325,54 +326,6 @@ function decodePathSegmentsSafely(rawPath) {
     segments.push(decoded);
   }
   return { segments, invalid: false };
-}
-
-function formatRscPushScript(kind, chunkStr) {
-  const arrName = `__DINOU_RSC_${kind}__`;
-  const pushFn = `__DINOU_RSC_${kind}_PUSH__`;
-  const encoded = safeJsonForInlineScript(chunkStr);
-  return `<script>(self.${arrName}=self.${arrName}||[]).push(${encoded});if(self.${pushFn})self.${pushFn}(${encoded});</script>`;
-}
-
-function formatRscDoneScript(kind) {
-  const doneName = `__DINOU_RSC_${kind}_DONE__`;
-  const closeFn = `__DINOU_RSC_${kind}_CLOSE__`;
-  return `<script>self.${doneName}=true;if(self.${closeFn})self.${closeFn}();</script>`;
-}
-
-function injectInlineRscIntoHtmlString(fullHtml, layoutRscText, pageRscText, hasLayout, cacheMeta = null) {
-  if (!fullHtml || !pageRscText || (hasLayout && !layoutRscText)) return fullHtml;
-  let cacheMetaScript = "";
-  if (cacheMeta && typeof cacheMeta === "object") {
-    if (cacheMeta.pageCacheMode) {
-      cacheMetaScript += `window.__DINOU_PAGE_CACHE_MODE__=${JSON.stringify(cacheMeta.pageCacheMode)};`;
-    }
-    if (cacheMeta.layoutCacheMode) {
-      cacheMetaScript += `window.__DINOU_LAYOUT_CACHE_MODE__=${JSON.stringify(cacheMeta.layoutCacheMode)};`;
-    }
-    if (cacheMeta.pageRevalidate !== undefined) {
-      cacheMetaScript += `window.__DINOU_PAGE_REVALIDATE__=${cacheMeta.pageRevalidate === null ? "null" : Number(cacheMeta.pageRevalidate)};`;
-    }
-    if (cacheMeta.layoutRevalidate !== undefined) {
-      cacheMetaScript += `window.__DINOU_LAYOUT_REVALIDATE__=${cacheMeta.layoutRevalidate === null ? "null" : Number(cacheMeta.layoutRevalidate)};`;
-    }
-  }
-  let inlineScripts =
-    `<script>window.__DINOU_INLINE_RSC__=true;${cacheMetaScript}window.__DINOU_RSC_P__=window.__DINOU_RSC_P__||[];window.__DINOU_RSC_L__=window.__DINOU_RSC_L__||[];</script>`;
-  if (hasLayout && layoutRscText) {
-    inlineScripts += formatRscPushScript("L", layoutRscText) + formatRscDoneScript("L");
-  }
-  inlineScripts += formatRscPushScript("P", pageRscText) + formatRscDoneScript("P");
-  const scriptMatch = fullHtml.match(/<script[^>]*\bsrc="\/(?:runtime|main)/i);
-  if (scriptMatch && typeof scriptMatch.index === "number") {
-    const idx = scriptMatch.index;
-    return fullHtml.slice(0, idx) + inlineScripts + fullHtml.slice(idx);
-  }
-  const bodyCloseIdx = fullHtml.toLowerCase().lastIndexOf("</body>");
-  if (bodyCloseIdx !== -1) {
-    return fullHtml.slice(0, bodyCloseIdx) + inlineScripts + fullHtml.slice(bodyCloseIdx);
-  }
-  return fullHtml + inlineScripts;
 }
 
 function createInlineRscHtmlStream(htmlStream, context, clientManifest) {
@@ -1454,14 +1407,55 @@ class WebResponseBridge extends PassThrough {
         this.headers.append("Set-Cookie", c);
       }
       let body = null;
-      if (chunk !== undefined && chunk !== null) {
-        body = chunk;
+      let rawBuf = null;
+      const isNullBodyStatus =
+        this.statusCode === 204 ||
+        this.statusCode === 205 ||
+        this.statusCode === 304;
+      if (!isNullBodyStatus && chunk !== undefined && chunk !== null) {
+        if (typeof Buffer !== "undefined") {
+          if (typeof chunk === "string") {
+            rawBuf = Buffer.from(chunk, "utf8");
+            body = rawBuf;
+          } else if (Buffer.isBuffer(chunk)) {
+            rawBuf = chunk;
+            body = rawBuf;
+          } else if (chunk instanceof Uint8Array) {
+            rawBuf = Buffer.from(
+              chunk.buffer,
+              chunk.byteOffset,
+              chunk.byteLength
+            );
+            body = rawBuf;
+          } else {
+            body = chunk;
+          }
+        } else if (typeof chunk === "string") {
+          rawBuf = new TextEncoder().encode(chunk);
+          body = rawBuf;
+        } else if (chunk instanceof Uint8Array) {
+          rawBuf = chunk;
+          body = rawBuf;
+        } else {
+          body = chunk;
+        }
+      }
+      if (rawBuf !== null) {
+        const ce = (this.headers.get("content-encoding") || "")
+          .trim()
+          .toLowerCase();
+        if (!this.headers.has("content-length") && (!ce || ce === "identity")) {
+          this.headers.set("Content-Length", String(rawBuf.byteLength));
+        }
       }
       const res = new Response(body, {
         status: this.statusCode,
         statusText: this.statusMessage || undefined,
         headers: this.headers,
       });
+      if (rawBuf !== null) {
+        res[DINOU_RAW_BODY] = rawBuf;
+      }
       this._resolved = true;
       this._resolveResponse(res);
       super.end();
@@ -5231,8 +5225,7 @@ async function handleRequestInner(request, platformContext = {}, cspNonceHolder 
                     controller.close();
                   },
                 });
-              let bootstrapScriptContent = `window.__DINOU_LAYOUTS__ = ${getDiscoveredLayoutsJson()};\n`;
-              bootstrapScriptContent +=
+              let bootstrapScriptContent =
                 `(function(){if(window.__DINOU_UNLOAD_GUARD__)return;window.__DINOU_UNLOAD_GUARD__=1;var u=function(){window.__DINOU_STATIC_EXPORT_UNLOADING__=true;};window.addEventListener("beforeunload",u);window.addEventListener("pagehide",u);window.addEventListener("pageshow",function(e){if(e&&e.persisted)window.__DINOU_STATIC_EXPORT_UNLOADING__=false;});window.addEventListener("click",function(e){if(e.defaultPrevented||window.__DINOU_ROUTER_NAVIGATE__||e.button!==0||e.metaKey||e.ctrlKey||e.shiftKey||e.altKey)return;var a=e.target&&e.target.closest&&e.target.closest("a");if(!a||(a.target&&a.target!=="_self")||a.hasAttribute("download"))return;var h=a.getAttribute("href");if(!h||/^(?:mailto:|tel:|javascript:|#)/i.test(h.trim()))return;try{var t=new URL(h,location.href);if(t.origin===location.origin&&t.pathname.replace(/\\/$/,"")===location.pathname.replace(/\\/$/,"")&&t.search===location.search&&t.hash)return;}catch(_){}u();});})();\n`;
               if (isPprRoute) {
                 bootstrapScriptContent += "window.__DINOU_USE_STATIC__ = false;\nwindow.__DINOU_PPR__ = true;\n";
@@ -5259,8 +5252,44 @@ async function handleRequestInner(request, platformContext = {}, cspNonceHolder 
                   waitForAll: true,
                 });
               });
-              const recomposedHtml = await new Response(htmlStream).text();
+              let recomposedHtml = await new Response(htmlStream).text();
               if (recomposedHtml) {
+                if (!isPprRoute) {
+                  const recomposePageReval =
+                    cachedItem.metadata?.pageRevalidate !== undefined &&
+                    cachedItem.metadata?.pageRevalidate !== null
+                      ? cachedItem.metadata.pageRevalidate
+                      : revalidate;
+                  let recomposeLayoutReval =
+                    typeof layoutMinRevalidate === "number" && layoutMinRevalidate >= 1
+                      ? layoutMinRevalidate
+                      : null;
+                  if (recomposeLayoutReval === null) {
+                    for (const lEntry of cachedHitActiveLayoutChain) {
+                      if (typeof lEntry.revalidate === "number" && lEntry.revalidate >= 1) {
+                        recomposeLayoutReval =
+                          recomposeLayoutReval === null
+                            ? lEntry.revalidate
+                            : Math.min(recomposeLayoutReval, lEntry.revalidate);
+                      }
+                    }
+                  }
+                  recomposedHtml = injectInlineRscIntoHtmlString(
+                    recomposedHtml,
+                    layoutRscText,
+                    pageRscText,
+                    true,
+                    {
+                      pageCacheMode: "static",
+                      layoutCacheMode: "static",
+                      pageRevalidate:
+                        typeof recomposePageReval === "number" && recomposePageReval >= 1
+                          ? recomposePageReval
+                          : null,
+                      layoutRevalidate: recomposeLayoutReval,
+                    }
+                  );
+                }
                 const updatedMeta = {
                   ...(cachedItem.metadata || {}),
                   pageGeneratedAt:
@@ -5610,8 +5639,8 @@ async function handleRequestInner(request, platformContext = {}, cspNonceHolder 
                 } catch (e) {}
 
                 const nextGenAt = Math.max(Date.now(), Number(metadata.generatedAt || 0) + 1);
-                // Update HTML with new timestamp
-                let html = cachedItem.content || "";
+                // Update HTML with new timestamp (strip stale inline RSC if present)
+                let html = stripInlineRscFromHtmlString(cachedItem.content || "");
                 const newTimestamp = new Date(nextGenAt).toISOString();
                 html = html.replace(
                   /<div data-testid="timestamp">[^<]*<\/div>/g,
@@ -5682,15 +5711,34 @@ async function handleRequestInner(request, platformContext = {}, cspNonceHolder 
       if (!bridge._explicitStatusSet) {
         bridge.status(metadata.status || 200);
       }
+      const cachedRawBuf =
+        cachedItem &&
+        cachedItem[DINOU_RAW_BUFFER] &&
+        ((typeof Buffer !== "undefined" && Buffer.isBuffer(cachedItem[DINOU_RAW_BUFFER])) ||
+          cachedItem[DINOU_RAW_BUFFER] instanceof Uint8Array)
+          ? cachedItem[DINOU_RAW_BUFFER]
+          : null;
       if (isHeadRequest) {
+        const ce = (bridge.headers.get("content-encoding") || "")
+          .trim()
+          .toLowerCase();
+        if (!bridge.headers.has("Content-Length") && (!ce || ce === "identity")) {
+          const byteLen = cachedRawBuf
+            ? cachedRawBuf.byteLength
+            : typeof cachedItem.content === "string"
+            ? typeof Buffer !== "undefined"
+              ? Buffer.byteLength(cachedItem.content, "utf8")
+              : new TextEncoder().encode(cachedItem.content).byteLength
+            : null;
+          if (byteLen !== null) {
+            bridge.setHeader("Content-Length", String(byteLen));
+          }
+        }
         bridge.end();
         return bridge.toResponse();
       }
-      let content = cachedItem.content;
-      if (typeof content === "string" && !content.includes("window.__DINOU_LAYOUTS__")) {
-        content = content.replace("</head>", `<script>window.__DINOU_LAYOUTS__=${getDiscoveredLayoutsJson()};</script></head>`);
-      }
-      bridge.end(content);
+      const content = cachedItem.content;
+      bridge.end(cachedRawBuf || content);
       return bridge.toResponse();
     }
 
@@ -6606,8 +6654,7 @@ async function handleRequestInner(request, platformContext = {}, cspNonceHolder 
             streamForCache = teed[1];
           }
 
-          let bootstrapScriptContent = `window.__DINOU_LAYOUTS__ = ${getDiscoveredLayoutsJson()};\n`;
-          bootstrapScriptContent +=
+          let bootstrapScriptContent =
             `(function(){if(window.__DINOU_UNLOAD_GUARD__)return;window.__DINOU_UNLOAD_GUARD__=1;var u=function(){window.__DINOU_STATIC_EXPORT_UNLOADING__=true;};window.addEventListener("beforeunload",u);window.addEventListener("pagehide",u);window.addEventListener("pageshow",function(e){if(e&&e.persisted)window.__DINOU_STATIC_EXPORT_UNLOADING__=false;});window.addEventListener("click",function(e){if(e.defaultPrevented||window.__DINOU_ROUTER_NAVIGATE__||e.button!==0||e.metaKey||e.ctrlKey||e.shiftKey||e.altKey)return;var a=e.target&&e.target.closest&&e.target.closest("a");if(!a||(a.target&&a.target!=="_self")||a.hasAttribute("download"))return;var h=a.getAttribute("href");if(!h||/^(?:mailto:|tel:|javascript:|#)/i.test(h.trim()))return;try{var t=new URL(h,location.href);if(t.origin===location.origin&&t.pathname.replace(/\\/$/,"")===location.pathname.replace(/\\/$/,"")&&t.search===location.search&&t.hash)return;}catch(_){}u();});})();\n`;
           if (shouldCacheISG && !isPprConfig) {
             bootstrapScriptContent += "window.__DINOU_USE_STATIC__ = true;\n";
@@ -6893,8 +6940,7 @@ async function handleRequestInner(request, platformContext = {}, cspNonceHolder 
                 ].filter(Boolean)
               : [errorClientEntry];
 
-            let errorBootstrapScript = `window.__DINOU_LAYOUTS__ = ${getDiscoveredLayoutsJson()};\n`;
-            errorBootstrapScript += "window.__DINOU_USE_STATIC__ = false;\n";
+            let errorBootstrapScript = "window.__DINOU_USE_STATIC__ = false;\n";
             errorBootstrapScript += `window.__DINOU_ERROR_MESSAGE__=${JSON.stringify(
               serializedError.message
             )};window.__DINOU_ERROR_NAME__=${JSON.stringify(
@@ -7004,7 +7050,7 @@ async function handleRequestInner(request, platformContext = {}, cspNonceHolder 
                 try {
                   const pageRscKey = cleanPath ? `${cleanPath}/page.rsc` : "page.rsc";
                   let pageRscText = precomputedPageRscText || "";
-                  if (context._resolvedPageClientJsx) {
+                  if (context._resolvedPageClientJsx !== undefined) {
                     if (!pageRscText) {
                       try {
                         const pageStream = requestStorage.run(context, () =>
@@ -7029,6 +7075,44 @@ async function handleRequestInner(request, platformContext = {}, cspNonceHolder 
                       pageRscText = await new Response(pageStream).text();
                     } catch (e) {
                       pageRscText = rscPayload;
+                    }
+                  }
+                  if (!genMeta.ppr && !isError && context._hasResolvedSegments && pageRscText) {
+                    let layoutRscText = precomputedLayoutRscText || "";
+                    const hasLayoutSeg =
+                      context._resolvedLayoutClientJsx !== null &&
+                      context._resolvedLayoutClientJsx !== undefined;
+                    if (hasLayoutSeg && !layoutRscText) {
+                      try {
+                        const layoutStream = requestStorage.run(context, () =>
+                          renderRSCStream(context._resolvedLayoutClientJsx, clientManifest, {
+                            runtime: "edge",
+                          })
+                        );
+                        layoutRscText = await new Response(layoutStream).text();
+                      } catch (e) {}
+                    }
+                    if (!hasLayoutSeg || layoutRscText) {
+                      fullHtml = injectInlineRscIntoHtmlString(
+                        fullHtml,
+                        layoutRscText,
+                        pageRscText,
+                        hasLayoutSeg,
+                        {
+                          pageCacheMode: "static",
+                          layoutCacheMode: hasDynamicLayoutConfig ? "dynamic" : "static",
+                          pageRevalidate:
+                            typeof revalidate === "number" && revalidate >= 1
+                              ? revalidate
+                              : null,
+                          layoutRevalidate:
+                            !hasDynamicLayoutConfig &&
+                            typeof layoutMinRevalidate === "number" &&
+                            layoutMinRevalidate >= 1
+                              ? layoutMinRevalidate
+                              : null,
+                        }
+                      );
                     }
                   }
                   if (pageRscText) {
@@ -7071,44 +7155,6 @@ async function handleRequestInner(request, platformContext = {}, cspNonceHolder 
                         }
                       }
                     } catch (e) {}
-                  }
-                  if (!platformContext?.isSSG && !genMeta.ppr && !isError && context._hasResolvedSegments && pageRscText) {
-                    let layoutRscText = precomputedLayoutRscText || "";
-                    const hasLayoutSeg =
-                      context._resolvedLayoutClientJsx !== null &&
-                      context._resolvedLayoutClientJsx !== undefined;
-                    if (hasLayoutSeg && !layoutRscText) {
-                      try {
-                        const layoutStream = requestStorage.run(context, () =>
-                          renderRSCStream(context._resolvedLayoutClientJsx, clientManifest, {
-                            runtime: "edge",
-                          })
-                        );
-                        layoutRscText = await new Response(layoutStream).text();
-                      } catch (e) {}
-                    }
-                    if (!hasLayoutSeg || layoutRscText) {
-                      fullHtml = injectInlineRscIntoHtmlString(
-                        fullHtml,
-                        layoutRscText,
-                        pageRscText,
-                        hasLayoutSeg,
-                        {
-                          pageCacheMode: "static",
-                          layoutCacheMode: hasDynamicLayoutConfig ? "dynamic" : "static",
-                          pageRevalidate:
-                            typeof revalidate === "number" && revalidate >= 1
-                              ? revalidate
-                              : null,
-                          layoutRevalidate:
-                            !hasDynamicLayoutConfig &&
-                            typeof layoutMinRevalidate === "number" &&
-                            layoutMinRevalidate >= 1
-                              ? layoutMinRevalidate
-                              : null,
-                        }
-                      );
-                    }
                   }
                   if (!platformContext?.isSSG || process.env.DINOU_DEBUG) {
                     console.log(`✅ [Edge ISG] Successfully cached ${reqPath} to KV`);
@@ -7384,7 +7430,7 @@ async function handleRequestInner(request, platformContext = {}, cspNonceHolder 
           return bridge.toResponse();
         }
 
-        let scripts = `<script>window.__DINOU_USE_STATIC__=true;window.__DINOU_LAYOUTS__=${getDiscoveredLayoutsJson()};</script>`;
+        let scripts = `<script>window.__DINOU_USE_STATIC__=true;</script>`;
         if (htmlPathOld && existsSync(htmlPathOld)) {
           scripts += `<script>window.__DINOU_USE_OLD_RSC__=true;</script>`;
         }

@@ -18,6 +18,7 @@ import {
   getMirrorPath,
 } from "./helpers-esbuild/swc-disk-cache.js";
 import { generateRouteTypes } from "../core/generate-route-types.js";
+import { syncGeneratedLayoutsModule } from "../core/discover-layouts.js";
 import { getDinouConfig } from "../core/load-dinou-config.js";
 import { loadEnvFiles } from "../core/env.js";
 
@@ -97,6 +98,9 @@ export async function startEsbuildDev(options = {}) {
     activeDinouConfig = await getDinouConfig();
     try {
       generateRouteTypes(process.cwd());
+    } catch (e) {}
+    try {
+      syncGeneratedLayoutsModule(process.cwd());
     } catch (e) {}
     manifest = {};
     const [

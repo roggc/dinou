@@ -9,6 +9,7 @@ import { fileURLToPath } from "url";
 import path from "node:path";
 import { updateManifestForModule } from "./helpers-esbuild/update-manifest-for-module.js";
 import { generateRouteTypes } from "../core/generate-route-types.js";
+import { syncGeneratedLayoutsModule } from "../core/discover-layouts.js";
 import { getDinouConfig } from "../core/load-dinou-config.js";
 import { loadEnvFiles } from "../core/env.js";
 import ensureVendorMode, {
@@ -56,6 +57,9 @@ try {
   const enableReactCompiler = dinouConfig?.reactCompiler !== false;
   try {
     generateRouteTypes(process.cwd());
+  } catch (e) {}
+  try {
+    syncGeneratedLayoutsModule(process.cwd());
   } catch (e) {}
   const manifest = {};
 

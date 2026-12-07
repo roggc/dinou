@@ -35,6 +35,10 @@ import {
   hydrateActiveChainPpr,
 } from "./layout-composition.js";
 import { fetchCloudflareDist2Asset } from "./static-assets.js";
+import {
+  injectInlineRscIntoHtmlString,
+  stripInlineRscFromHtmlString,
+} from "./inline-rsc.js";
 
 let _cachedRevalLayoutsRef = null;
 let _cachedRevalLayoutsJson = "[]";
@@ -757,6 +761,7 @@ async function revalidatePage(reqPath, internalOptions = {}) {
     let composedLeafLayoutMetaKey = null;
     let composedLeafLayoutGen = 0;
     let hasDynamicLayoutInChain = false;
+    let layoutMinRevalidate = null;
     try {
       const activeChain = getActiveLayoutChain(reqSegments, {}, srcFolder);
       if (activeChain.length > 0) {
@@ -782,6 +787,13 @@ async function revalidatePage(reqPath, internalOptions = {}) {
           entry.suspenseCount = Number(lMetaObj?.suspenseCount || 0);
           entry.holes = Array.isArray(lMetaObj?.holes) ? lMetaObj.holes : [];
           entry.isDynamic = Boolean(lCfg?.isDynamic || lMetaObj?.dynamic);
+          const lReval = lCfg?.revalidate ?? lMetaObj?.revalidate;
+          if (!entry.isDynamic && typeof lReval === "number" && lReval >= 1) {
+            layoutMinRevalidate =
+              layoutMinRevalidate === null
+                ? lReval
+                : Math.min(layoutMinRevalidate, lReval);
+          }
           if (entry.isDynamic) {
             hasDynamicLayoutInChain = true;
           }
@@ -901,6 +913,7 @@ async function revalidatePage(reqPath, internalOptions = {}) {
     let slotSnapshotGenTime = 0;
 
     let newHtml = cached ? cached.content : "";
+    let didRenderNewHtml = false;
     let renderedRsc = "";
     let pageRscForCompose = "";
     let renderedFullRsc = "";
@@ -1091,10 +1104,9 @@ async function revalidatePage(reqPath, internalOptions = {}) {
 
           const renderHtmlStream =
             typeof globalThis !== "undefined" && globalThis.__DINOU_RENDER_HTML_STREAM__;
-          const knownLayoutsJson = getRevalLayoutsJson();
           const bootstrapScriptContent = isRoutePpr
-            ? `window.__DINOU_LAYOUTS__ = ${knownLayoutsJson};\nwindow.__DINOU_USE_STATIC__ = false;\nwindow.__DINOU_PPR__ = true;\nwindow.__DINOU_BUILD_ID__ = "${newGenTime}";\n`
-            : `window.__DINOU_LAYOUTS__ = ${knownLayoutsJson};\nwindow.__DINOU_USE_STATIC__ = true;\nwindow.__DINOU_BUILD_ID__ = "${newGenTime}";\n`;
+            ? `window.__DINOU_USE_STATIC__ = false;\nwindow.__DINOU_PPR__ = true;\nwindow.__DINOU_BUILD_ID__ = "${newGenTime}";\n`
+            : `window.__DINOU_USE_STATIC__ = true;\nwindow.__DINOU_BUILD_ID__ = "${newGenTime}";\n`;
           const assetManifest =
             (typeof globalThis !== "undefined" && globalThis.__DINOU_ASSET_MANIFEST__) || {};
           const rawMain = assetManifest["main.js"] || "/main.js";
@@ -1139,6 +1151,7 @@ async function revalidatePage(reqPath, internalOptions = {}) {
               const htmlText = await new Response(htmlStream).text();
               if (htmlText) {
                 newHtml = htmlText;
+                didRenderNewHtml = true;
                 composedFromCachedLayout = true;
               }
             } catch (composeErr) {
@@ -1162,6 +1175,7 @@ async function revalidatePage(reqPath, internalOptions = {}) {
               if (htmlText) {
                 renderedFullRsc = pageRscForCompose;
                 newHtml = htmlText;
+                didRenderNewHtml = true;
                 composedFromCachedLayout = true;
               }
             } catch (composeErr) {}
@@ -1207,6 +1221,7 @@ async function revalidatePage(reqPath, internalOptions = {}) {
                 const htmlText = await new Response(htmlStream).text();
                 if (htmlText) {
                   newHtml = htmlText;
+                  didRenderNewHtml = true;
                 }
               } else {
                 renderedFullRsc = await new Response(fullRscStream).text();
@@ -1457,6 +1472,39 @@ async function revalidatePage(reqPath, internalOptions = {}) {
     } catch (e) {}
 
     if (newHtml && !hasDynamicLayoutInChain) {
+      if (!isRoutePpr) {
+        const inlinePageRsc = finalPageRscToWrite || (!hasActiveLayoutChain ? finalFullRscToWrite : "");
+        const canInjectInlineRsc = Boolean(
+          inlinePageRsc && (!hasActiveLayoutChain || activeLayoutRscText)
+        );
+        if (canInjectInlineRsc) {
+          const effPageReval =
+            currentMeta.pageRevalidate !== undefined && currentMeta.pageRevalidate !== null
+              ? currentMeta.pageRevalidate
+              : currentMeta.revalidate;
+          newHtml = injectInlineRscIntoHtmlString(
+            newHtml,
+            hasActiveLayoutChain ? activeLayoutRscText : "",
+            inlinePageRsc,
+            hasActiveLayoutChain,
+            {
+              pageCacheMode: "static",
+              layoutCacheMode: "static",
+              pageRevalidate:
+                typeof effPageReval === "number" && effPageReval >= 1
+                  ? effPageReval
+                  : null,
+              layoutRevalidate:
+                typeof layoutMinRevalidate === "number" && layoutMinRevalidate >= 1
+                  ? layoutMinRevalidate
+                  : null,
+            },
+            { replaceExisting: !didRenderNewHtml }
+          );
+        } else if (!didRenderNewHtml) {
+          newHtml = stripInlineRscFromHtmlString(newHtml);
+        }
+      }
       await storage.set(htmlKey, newHtml, currentMeta);
       if (isRoutePpr) {
         await storage.set(shellHtmlKey, newHtml, currentMeta);

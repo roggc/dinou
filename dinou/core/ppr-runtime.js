@@ -30,27 +30,11 @@ import {
   getActiveLayoutSegmentStore,
 } from "./ppr-context.js";
 import { fetchCloudflareDist2Asset } from "./static-assets.js";
-
-function safeJsonForInlineScript(str) {
-  return JSON.stringify(str)
-    .replace(/</g, "\\u003c")
-    .replace(/>/g, "\\u003e")
-    .replace(/\u2028/g, "\\u2028")
-    .replace(/\u2029/g, "\\u2029");
-}
-
-function formatRscPushScript(kind, chunkStr) {
-  const arrName = `__DINOU_RSC_${kind}__`;
-  const pushFn = `__DINOU_RSC_${kind}_PUSH__`;
-  const encoded = safeJsonForInlineScript(chunkStr);
-  return `<script>(self.${arrName}=self.${arrName}||[]).push(${encoded});if(self.${pushFn})self.${pushFn}(${encoded});</script>`;
-}
-
-function formatRscDoneScript(kind) {
-  const doneName = `__DINOU_RSC_${kind}_DONE__`;
-  const closeFn = `__DINOU_RSC_${kind}_CLOSE__`;
-  return `<script>self.${doneName}=true;if(self.${closeFn})self.${closeFn}();</script>`;
-}
+import {
+  safeJsonForInlineScript,
+  formatRscPushScript,
+  formatRscDoneScript,
+} from "./inline-rsc.js";
 
 async function readShellJsonFromStorage(storage, key, platformContext, reqUrl) {
   if (!key) return null;
@@ -1140,16 +1124,6 @@ async function handlePprResume({
 
   let shellHtml = cachedItem.content;
   if (typeof shellHtml === "string") {
-    if (!shellHtml.includes("window.__DINOU_LAYOUTS__")) {
-      const layoutsJson =
-        typeof getDiscoveredLayoutsJson === "function"
-          ? getDiscoveredLayoutsJson()
-          : JSON.stringify(typeof getDiscoveredLayouts === "function" ? getDiscoveredLayouts() : {});
-      shellHtml = shellHtml.replace(
-        "</head>",
-        `<script>window.__DINOU_LAYOUTS__=${layoutsJson};</script></head>`
-      );
-    }
     shellHtml = shellHtml.replace(
       /window\.__DINOU_USE_STATIC__\s*=\s*true;?/g,
       "window.__DINOU_USE_STATIC__ = false; window.__DINOU_PPR__ = true;"
