@@ -15,7 +15,7 @@ export function formatRscPushScript(kind, chunkStr) {
   const arrName = `__DINOU_RSC_${kind}__`;
   const pushFn = `__DINOU_RSC_${kind}_PUSH__`;
   const encoded = safeJsonForInlineScript(chunkStr);
-  return `<script>(self.${arrName}=self.${arrName}||[]).push(${encoded});if(self.${pushFn})self.${pushFn}(${encoded});</script>`;
+  return `<script>(function(c){if(self.${pushFn})self.${pushFn}(c);else(self.${arrName}=self.${arrName}||[]).push(c);})(${encoded});</script>`;
 }
 
 export function formatRscDoneScript(kind) {
@@ -38,7 +38,7 @@ export function stripInlineRscFromHtmlString(html) {
       ""
     )
     .replace(
-      /<script[^>]*>\(self\.__DINOU_RSC_[LP]__=self\.__DINOU_RSC_[LP]__\|\|\[\]\)\.push\([\s\S]*?<\/script>/g,
+      /<script[^>]*>(?:\(function\(c\)\{if\(self\.__DINOU_RSC_[LP]_PUSH__\)|\(self\.__DINOU_RSC_[LP]__=self\.__DINOU_RSC_[LP]__\|\|\[\]\)\.push\()[\s\S]*?<\/script>/g,
       ""
     )
     .replace(
