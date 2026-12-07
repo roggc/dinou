@@ -4,6 +4,8 @@
 
 import { Readable } from "node:stream";
 
+const DINOU_RAW_BODY = Symbol.for("dinou.rawResponseBody");
+
 /**
  * Converts a Node.js IncomingMessage / Express Request into a standard Web Request.
  * When `res` (ServerResponse) is provided, wires `request.signal` to abort cleanly
@@ -237,8 +239,12 @@ async function sendWebResponseToNode(webResponse, res) {
     res.setHeader("Connection", "close");
   }
 
-  if (!webResponse.body || reqMethod === "HEAD") {
-    if (webResponse.body && typeof webResponse.body.cancel === "function") {
+  if (reqMethod === "HEAD") {
+    if (
+      !webResponse[DINOU_RAW_BODY] &&
+      webResponse.body &&
+      typeof webResponse.body.cancel === "function"
+    ) {
       try {
         const cancelResult = webResponse.body.cancel();
         if (cancelResult && typeof cancelResult.catch === "function") {
@@ -246,6 +252,38 @@ async function sendWebResponseToNode(webResponse, res) {
         }
       } catch (_) {}
     }
+    return res.end();
+  }
+
+  const rawBuf = webResponse[DINOU_RAW_BODY];
+  if (rawBuf && (Buffer.isBuffer(rawBuf) || rawBuf instanceof Uint8Array)) {
+    if (res.destroyed || res.writableEnded) {
+      return;
+    }
+    const nodeBuf = Buffer.isBuffer(rawBuf)
+      ? rawBuf
+      : Buffer.from(rawBuf.buffer, rawBuf.byteOffset, rawBuf.byteLength);
+    const existingContentLength =
+      typeof res.getHeader === "function"
+        ? res.getHeader("content-length")
+        : webResponse.headers.get("content-length");
+    if (!hasMiddlewareCompression && !existingContentLength) {
+      const rawResCe =
+        typeof res.getHeader === "function"
+          ? res.getHeader("content-encoding")
+          : webResponse.headers.get("content-encoding");
+      const resCe = String(rawResCe || "")
+        .trim()
+        .toLowerCase();
+      if (!resCe || resCe === "identity") {
+        res.setHeader("Content-Length", String(nodeBuf.byteLength));
+      }
+    }
+    res.end(nodeBuf);
+    return;
+  }
+
+  if (!webResponse.body) {
     return res.end();
   }
 
@@ -370,10 +408,12 @@ async function sendWebResponseToNode(webResponse, res) {
 }
 
 export {
+  DINOU_RAW_BODY,
   nodeToWebRequest,
   sendWebResponseToNode,
 };
 export default {
+  DINOU_RAW_BODY,
   nodeToWebRequest,
   sendWebResponseToNode,
 };

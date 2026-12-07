@@ -36,6 +36,7 @@ import {
   filterEscapedClientManifest,
 } from "../core/resolve-contextual-dinou.js";
 import { discoverLayoutsFromFs, sortEntriesByName } from "../core/discover-layouts.js";
+import { buildImportMapHtml } from "../core/import-map.js";
 import { createServerCssModulesPlugin } from "../core/server-css-modules-plugin.js";
 import {
   createServerAssetPlugin,
@@ -299,11 +300,21 @@ if (slotChunkId) {
   }
 }
 
+const getSafeFallbackClientId = (compPath) => {
+  const resolved = path.resolve(compPath);
+  const rel = path.relative(projectRoot, resolved).replace(/\\/g, "/");
+  if (rel && !rel.startsWith("..") && !path.isAbsolute(rel)) {
+    return `file:///${rel}`;
+  }
+  return `file:///${path.basename(resolved)}`;
+};
+
 for (const comp of clientComponents) {
   const fileUrl = pathToFileURL(comp).href;
   const fileUrlLower = fileUrl.replace(/file:\/\/\/([a-zA-Z]):/, (m, d) => 'file:///' + d.toLowerCase() + ':');
   const fileUrlUpper = fileUrl.replace(/file:\/\/\/([a-zA-Z]):/, (m, d) => 'file:///' + d.toUpperCase() + ':');
   const compResolved = path.resolve(comp);
+  const safeFallbackId = getSafeFallbackClientId(compResolved);
   const isCoreLink = candidateLinkPaths.has(compResolved);
   const isCoreRedirect = candidateRedirectPaths.has(compResolved);
   const isCoreSlot = candidateSlotPaths.has(compResolved);
@@ -328,7 +339,7 @@ for (const comp of clientComponents) {
         name: "default",
       };
     } else {
-      normalizedManifest[fileUrlLower] = { id: fileUrlLower, chunks: [], name: "*" };
+      normalizedManifest[fileUrlLower] = { id: safeFallbackId, chunks: [], name: "*" };
     }
   }
   if (!normalizedManifest[fileUrlUpper]) {
@@ -351,7 +362,7 @@ for (const comp of clientComponents) {
         name: "default",
       };
     } else {
-      normalizedManifest[fileUrlUpper] = { id: fileUrlLower, chunks: [], name: "*" };
+      normalizedManifest[fileUrlUpper] = { id: safeFallbackId, chunks: [], name: "*" };
     }
   }
 }
@@ -373,84 +384,10 @@ if (assetManifestPath && fs.existsSync(assetManifestPath)) {
   manifestInlines += `\nglobalThis.__DINOU_ASSET_MANIFEST__ = {};\n`;
 }
 
-let importMapHtml = "";
-if (!isWebpackBuild && Object.keys(parsedClientManifest).length > 0) {
-  const imports = {};
-  const moduleBasePath = pathToFileURL(projectRoot).href + "/";
-  const moduleBasePathLower = moduleBasePath.replace(
-    /^file:\/\/\/([a-zA-Z]):/,
-    (_, d) => `file:///${d.toLowerCase()}:`
-  );
-  const moduleBasePathUpper = moduleBasePath.replace(
-    /^file:\/\/\/([a-zA-Z]):/,
-    (_, d) => `file:///${d.toUpperCase()}:`
-  );
-
-  for (const [key, val] of Object.entries(parsedClientManifest)) {
-    let specifier = key;
-    if (specifier.startsWith(moduleBasePathUpper)) {
-      specifier = specifier.slice(moduleBasePathUpper.length);
-    } else if (specifier.startsWith(moduleBasePathLower)) {
-      specifier = specifier.slice(moduleBasePathLower.length);
-    }
-    const hashIdx = specifier.indexOf("#");
-    if (hashIdx !== -1) {
-      specifier = specifier.slice(0, hashIdx);
-    }
-    imports[specifier] = val.id;
-
-    const srcIdx = key.indexOf("/src/");
-    if (srcIdx !== -1) {
-      const srcRel = "src/" + key.slice(srcIdx + 5).split("#")[0];
-      imports[srcRel] = val.id;
-      imports["/" + srcRel] = val.id;
-      imports["./" + srcRel] = val.id;
-    }
-    const dinouIdx = key.lastIndexOf("/dinou/");
-    if (dinouIdx !== -1) {
-      const dinouRel = "dinou/" + key.slice(dinouIdx + 7).split("#")[0];
-      imports[dinouRel] = val.id;
-      imports["/" + dinouRel] = val.id;
-      imports["./" + dinouRel] = val.id;
-    }
-  }
-
-  if (linkChunkId) {
-    imports["dinou/core/link.jsx"] = linkChunkId;
-    imports["dinou/core/link"] = linkChunkId;
-    imports["/dinou/core/link.jsx"] = linkChunkId;
-    imports["./dinou/core/link.jsx"] = linkChunkId;
-    for (const lp of candidateLinkPaths) {
-      for (const u of generateAllUrlVariants(lp)) {
-        imports[u] = linkChunkId;
-      }
-    }
-  }
-  if (redirectChunkId) {
-    imports["dinou/core/client-redirect.jsx"] = redirectChunkId;
-    imports["dinou/core/client-redirect"] = redirectChunkId;
-    imports["/dinou/core/client-redirect.jsx"] = redirectChunkId;
-    imports["./dinou/core/client-redirect.jsx"] = redirectChunkId;
-    for (const rp of candidateRedirectPaths) {
-      for (const u of generateAllUrlVariants(rp)) {
-        imports[u] = redirectChunkId;
-      }
-    }
-  }
-  if (slotChunkId) {
-    imports["dinou/core/slot.js"] = slotChunkId;
-    imports["dinou/core/slot"] = slotChunkId;
-    imports["/dinou/core/slot.js"] = slotChunkId;
-    imports["./dinou/core/slot.js"] = slotChunkId;
-    for (const sp of candidateSlotPaths) {
-      for (const u of generateAllUrlVariants(sp)) {
-        imports[u] = slotChunkId;
-      }
-    }
-  }
-
-  importMapHtml = `<script type="importmap">{"imports":${JSON.stringify(imports)}}</script>`;
-}
+const importMapHtml = buildImportMapHtml({
+  parsedClientManifest,
+  isWebpackBuild,
+});
 
 manifestInlines += `\nglobalThis.__DINOU_IMPORT_MAP_HTML__ = ${JSON.stringify(importMapHtml)};\n`;
 
@@ -540,7 +477,9 @@ function addClientModule(key, valueExpr) {
 clientComponents.forEach((compPath, index) => {
   const fileUrl = pathToFileURL(compPath).href;
   const altFileUrl = fileUrl.replace(/file:\/\/\/([a-zA-Z]):/, (m, d) => 'file:///' + (d === d.toLowerCase() ? d.toUpperCase() : d.toLowerCase()) + ':');
+  const safeFallbackId = getSafeFallbackClientId(compPath);
   addClientModule(fileUrl, `mod_${index}`);
+  addClientModule(safeFallbackId, `mod_${index}`);
   if (altFileUrl !== fileUrl) {
     addClientModule(altFileUrl, `mod_${index}`);
   }
@@ -624,7 +563,9 @@ function addModuleMap(key, valueObjStr) {
 clientComponents.forEach((compPath) => {
   const fileUrl = pathToFileURL(compPath).href;
   const altFileUrl = fileUrl.replace(/file:\/\/\/([a-zA-Z]):/, (m, d) => 'file:///' + (d === d.toLowerCase() ? d.toUpperCase() : d.toLowerCase()) + ':');
+  const safeFallbackId = getSafeFallbackClientId(compPath);
   addModuleMap(fileUrl, `{ "*": { id: ${JSON.stringify(fileUrl)}, chunks: [], name: "*" } }`);
+  addModuleMap(safeFallbackId, `{ "*": { id: ${JSON.stringify(fileUrl)}, chunks: [], name: "*" } }`);
   if (altFileUrl !== fileUrl) {
     addModuleMap(altFileUrl, `{ "*": { id: ${JSON.stringify(fileUrl)}, chunks: [], name: "*" } }`);
   }

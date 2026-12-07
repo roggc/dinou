@@ -6,6 +6,7 @@ import path from "node:path";
 import fs from "node:fs";
 
 const DEFAULT_REMOTE_STORAGE_TIMEOUT_MS = 5000;
+const DINOU_RAW_BUFFER = Symbol.for("dinou.storageRawBuffer");
 
 function resolveStorageTimeoutMs(explicitTimeout) {
   if (explicitTimeout === false || explicitTimeout === 0) {
@@ -690,14 +691,14 @@ class FileSystemStorage extends StorageAdapter {
   async get(key) {
     let targetPath = this._resolve(key);
     if (!targetPath) return null;
-    let content;
+    let rawBuffer;
     try {
-      content = fs.readFileSync(targetPath, "utf8");
+      rawBuffer = fs.readFileSync(targetPath);
     } catch (err) {
       if (err && (err.code === "EISDIR" || err.code === "EPERM")) {
         targetPath = path.join(targetPath, "index.html");
         try {
-          content = fs.readFileSync(targetPath, "utf8");
+          rawBuffer = fs.readFileSync(targetPath);
         } catch (err2) {
           return null;
         }
@@ -705,6 +706,7 @@ class FileSystemStorage extends StorageAdapter {
         return null;
       }
     }
+    const content = rawBuffer.toString("utf8");
 
     const cleanKey = String(key || "").replace(/\\/g, "/");
     const isMetaJson = cleanKey.endsWith("metadata.json") || path.basename(targetPath).endsWith("metadata.json");
@@ -739,7 +741,9 @@ class FileSystemStorage extends StorageAdapter {
     try {
       metadata = JSON.parse(fs.readFileSync(metaPath, "utf8"));
     } catch (e) {}
-    return { content, metadata };
+    const result = { content, metadata };
+    result[DINOU_RAW_BUFFER] = rawBuffer;
+    return result;
   }
 
   async getSlotMetadata(slotId) {
@@ -1425,7 +1429,22 @@ class MemoryStorage extends StorageAdapter {
       item = this.store.get(cleanKey ? `${cleanKey}/index.html` : "index.html");
     }
     if (!item) return null;
-    return { content: item.content, metadata: item.metadata };
+    const result = { content: item.content, metadata: item.metadata };
+    if (typeof item.content === "string") {
+      if (!item.rawBuffer) {
+        item.rawBuffer =
+          typeof Buffer !== "undefined"
+            ? Buffer.from(item.content, "utf8")
+            : new TextEncoder().encode(item.content);
+      }
+      result[DINOU_RAW_BUFFER] = item.rawBuffer;
+    } else if (
+      (typeof Buffer !== "undefined" && Buffer.isBuffer(item.content)) ||
+      item.content instanceof Uint8Array
+    ) {
+      result[DINOU_RAW_BUFFER] = item.content;
+    }
+    return result;
   }
 
   async getSlotMetadata(slotId) {
@@ -1438,7 +1457,8 @@ class MemoryStorage extends StorageAdapter {
   async set(key, content, metadata = null) {
     this._unmarkDeleted(key);
     const cleanKey = this._cleanKey(key);
-    this.store.set(cleanKey, { content, metadata });
+    const entry = { content, metadata, rawBuffer: null };
+    this.store.set(cleanKey, entry);
     if (cleanKey.startsWith("slots/")) {
       this._updateSlotTagIndex(cleanKey, content, metadata);
     }
@@ -1452,9 +1472,9 @@ class MemoryStorage extends StorageAdapter {
     this._fullTagIndex.upsert(cleanKey, effectiveMeta);
     if (cleanKey.endsWith("/index.html")) {
       const folderKey = cleanKey.slice(0, -11);
-      this.store.set(folderKey, { content, metadata });
+      this.store.set(folderKey, entry);
     } else if (cleanKey === "index.html") {
-      this.store.set("", { content, metadata });
+      this.store.set("", entry);
     }
   }
 
@@ -2409,6 +2429,7 @@ async function readDist2Fallback(storage, key, knownTags = []) {
 
 export {
   DEFAULT_REMOTE_STORAGE_TIMEOUT_MS,
+  DINOU_RAW_BUFFER,
   withStorageTimeout,
   StorageAdapter,
   FileSystemStorage,
@@ -2423,6 +2444,7 @@ export {
 };
 export default {
   DEFAULT_REMOTE_STORAGE_TIMEOUT_MS,
+  DINOU_RAW_BUFFER,
   withStorageTimeout,
   StorageAdapter,
   FileSystemStorage,

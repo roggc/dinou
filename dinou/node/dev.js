@@ -50,7 +50,8 @@ import {
   applyConfigureServerPlugins,
 } from "../core/node-middleware-runner.js";
 import { generateRouteModulesCode, generateRouteTypes } from "../core/route-generator.js";
-import { discoverLayoutsFromFs } from "../core/discover-layouts.js";
+import { discoverLayoutsFromFs, syncGeneratedLayoutsModule } from "../core/discover-layouts.js";
+import { buildImportMapHtml } from "../core/import-map.js";
 import { esbuildContextualDinouPlugin, isUnderscoreEscapedSrcPath } from "../core/resolve-contextual-dinou.js";
 import {
   getStaticContentType,
@@ -778,73 +779,10 @@ async function updateManifestsState(options = {}) {
   globalThis.__DINOU_ASSET_MANIFEST__ = parsedAssetManifest;
 
   // Import map generation for non-Webpack (esbuild / rollup)
-  let importMapHtml = "";
-  if (!isWebpackBuild && Object.keys(parsedClientManifest).length > 0) {
-    const imports = {};
-    const moduleBasePath = pathToFileURL(projectRoot).href + "/";
-    const moduleBasePathLower = moduleBasePath.replace(
-      /^file:\/\/\/([a-zA-Z]):/,
-      (_, d) => `file:///${d.toLowerCase()}:`
-    );
-    const moduleBasePathUpper = moduleBasePath.replace(
-      /^file:\/\/\/([a-zA-Z]):/,
-      (_, d) => `file:///${d.toUpperCase()}:`
-    );
-    for (const [key, val] of Object.entries(parsedClientManifest)) {
-      let specifier = key;
-      if (specifier.startsWith(moduleBasePathUpper)) {
-        specifier = specifier.slice(moduleBasePathUpper.length);
-      } else if (specifier.startsWith(moduleBasePathLower)) {
-        specifier = specifier.slice(moduleBasePathLower.length);
-      }
-      const hashIdx = specifier.indexOf("#");
-      if (hashIdx !== -1) specifier = specifier.slice(0, hashIdx);
-      imports[specifier] = val.id;
-
-      const srcIdx = key.indexOf("/src/");
-      if (srcIdx !== -1) {
-        const srcRel = "src/" + key.slice(srcIdx + 5).split("#")[0];
-        imports[srcRel] = val.id;
-        imports["/" + srcRel] = val.id;
-        imports["./" + srcRel] = val.id;
-      }
-      const dinouIdx = key.lastIndexOf("/dinou/");
-      if (dinouIdx !== -1) {
-        const dinouRel = "dinou/" + key.slice(dinouIdx + 7).split("#")[0];
-        imports[dinouRel] = val.id;
-        imports["/" + dinouRel] = val.id;
-        imports["./" + dinouRel] = val.id;
-      }
-    }
-    if (linkChunkId) {
-      imports["dinou/core/link.jsx"] = linkChunkId;
-      imports["dinou/core/link"] = linkChunkId;
-      imports["/dinou/core/link.jsx"] = linkChunkId;
-      imports["./dinou/core/link.jsx"] = linkChunkId;
-      for (const lp of candidateLinkPaths) {
-        for (const u of generateAllUrlVariants(lp)) imports[u] = linkChunkId;
-      }
-    }
-    if (redirectChunkId) {
-      imports["dinou/core/client-redirect.jsx"] = redirectChunkId;
-      imports["dinou/core/client-redirect"] = redirectChunkId;
-      imports["/dinou/core/client-redirect.jsx"] = redirectChunkId;
-      imports["./dinou/core/client-redirect.jsx"] = redirectChunkId;
-      for (const rp of candidateRedirectPaths) {
-        for (const u of generateAllUrlVariants(rp)) imports[u] = redirectChunkId;
-      }
-    }
-    if (slotChunkId) {
-      imports["dinou/core/slot.js"] = slotChunkId;
-      imports["dinou/core/slot"] = slotChunkId;
-      imports["/dinou/core/slot.js"] = slotChunkId;
-      imports["./dinou/core/slot.js"] = slotChunkId;
-      for (const sp of candidateSlotPaths) {
-        for (const u of generateAllUrlVariants(sp)) imports[u] = slotChunkId;
-      }
-    }
-    importMapHtml = `<script type="importmap">{"imports":${JSON.stringify(imports)}}</script>`;
-  }
+  const importMapHtml = buildImportMapHtml({
+    parsedClientManifest,
+    isWebpackBuild,
+  });
   globalThis.__DINOU_IMPORT_MAP_HTML__ = importMapHtml;
 
   // Dynamic SSR module map and chunk reverse mapping for 0-rebuild dev SSR
@@ -2158,6 +2096,15 @@ async function doRebuildBatch(changesMap) {
       }
     }
 
+    if (needsStructureRebuild) {
+      try {
+        const layoutsSync = syncGeneratedLayoutsModule(projectRoot, fs);
+        if (layoutsSync.changed && layoutsSync.filePath) {
+          clientFilesToNotify.push(layoutsSync.filePath);
+        }
+      } catch (e) {}
+    }
+
     // For Esbuild/Rollup, `restart()` recreates the bundler and compiles all files
     // fresh from disk, so firing incremental notifications before `restart()` would
     // just race against context disposal. Webpack's `restart()` awaits its watch
@@ -2993,6 +2940,28 @@ async function startClientBundler(tool) {
     let isWebpackCompiling = false;
     let webpackInvalidateTimer = null;
     let webpackSafetyTimer = null;
+    const pendingWebpackReinvalidatePaths = new Set();
+    const queuedWebpackTimerPaths = new Set();
+
+    function invalidateWebpackCompiler(modifiedPaths = null) {
+      try {
+        if (modifiedPaths && modifiedPaths.size > 0) {
+          for (const p of modifiedPaths) {
+            compiler.inputFileSystem?.purge?.(p);
+          }
+          compiler.fileSystemInfo?.clearCaches?.();
+          if (typeof compiler.watching?.invalidateWithChangesAndRemovals === "function") {
+            compiler.watching.invalidateWithChangesAndRemovals(new Set(modifiedPaths));
+            return;
+          }
+        }
+        if (devServer?.middleware?.invalidate) {
+          devServer.middleware.invalidate();
+        } else if (compiler.watching?.invalidate) {
+          compiler.watching.invalidate();
+        }
+      } catch (e) {}
+    }
 
     function startBuildWait() {
       notifyClientBuildStart();
@@ -3055,6 +3024,12 @@ async function startClientBundler(tool) {
           clearTimeout(webpackInvalidateTimer);
           webpackInvalidateTimer = null;
         }
+        if (pendingWebpackReinvalidatePaths.size > 0) {
+          const toReplay = new Set(pendingWebpackReinvalidatePaths);
+          pendingWebpackReinvalidatePaths.clear();
+          invalidateWebpackCompiler(toReplay);
+          return;
+        }
         globalThis.__DINOU_WEBPACK_MODIFIED_FILES__?.clear();
         try {
           await onManifestUpdated();
@@ -3065,26 +3040,36 @@ async function startClientBundler(tool) {
           initialResolved = true;
           resolve({
             notifyFileChanged: (filePath) => {
+              let absModified = null;
               if (filePath) {
+                absModified = path.resolve(filePath);
+                try {
+                  compiler.inputFileSystem?.purge?.(absModified);
+                  compiler.fileSystemInfo?.clearCaches?.();
+                } catch (e) {}
                 if (!globalThis.__DINOU_WEBPACK_MODIFIED_FILES__) {
                   globalThis.__DINOU_WEBPACK_MODIFIED_FILES__ = new Set();
                 }
                 globalThis.__DINOU_WEBPACK_MODIFIED_FILES__.add(
-                  path.resolve(filePath).replace(/\\/g, "/").toLowerCase()
+                  absModified.replace(/\\/g, "/").toLowerCase()
                 );
+                if (isWebpackCompiling) {
+                  pendingWebpackReinvalidatePaths.add(absModified);
+                } else {
+                  queuedWebpackTimerPaths.add(absModified);
+                }
               }
               const p = startBuildWait();
               if (!isWebpackCompiling && !webpackInvalidateTimer) {
                 webpackInvalidateTimer = setTimeout(() => {
                   webpackInvalidateTimer = null;
                   if (!isWebpackCompiling && buildWaitPromise) {
-                    try {
-                      if (devServer?.middleware?.invalidate) {
-                        devServer.middleware.invalidate();
-                      } else if (compiler.watching?.invalidate) {
-                        compiler.watching.invalidate();
-                      }
-                    } catch (e) {}
+                    const mods =
+                      queuedWebpackTimerPaths.size > 0
+                        ? new Set(queuedWebpackTimerPaths)
+                        : null;
+                    queuedWebpackTimerPaths.clear();
+                    invalidateWebpackCompiler(mods);
                   }
                 }, 50);
               }
@@ -3588,6 +3573,9 @@ server.listen(PORT, async () => {
   const buildTool = isWebpackBuild ? "webpack" : (process.env.DINOU_BUILD_TOOL || "esbuild");
 
   if (process.env.DINOU_STANDALONE_SERVER !== "true") {
+    try {
+      syncGeneratedLayoutsModule(projectRoot, fs);
+    } catch (e) {}
     updateSpinner(`Bundling client with ${buildTool}...`);
     try {
       const tClient0 = Date.now();
