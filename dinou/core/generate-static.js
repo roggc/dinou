@@ -267,14 +267,16 @@ async function generateStatic() {
                 ? htmlItem.metadata.holes
                 : routeMeta.holes || [];
             if (htmlItem) {
-              await storage.set(shellHtmlKey, htmlItem.content, {
+              const shellMeta = {
                 ...(htmlItem.metadata || {}),
                 ppr: true,
                 ...(routeMeta && typeof routeMeta.pagePpr === "boolean"
                   ? { pagePpr: routeMeta.pagePpr }
                   : {}),
                 holes: effectiveHoles,
-              });
+              };
+              delete shellMeta.etag;
+              await storage.set(shellHtmlKey, htmlItem.content, shellMeta);
             }
             const metaItem = await storage.get(metaKey);
             let metaObj = {};
@@ -282,6 +284,7 @@ async function generateStatic() {
               metaObj = metaItem ? JSON.parse(metaItem.content || "{}") : {};
             } catch (e) {}
             metaObj.ppr = true;
+            delete metaObj.etag;
             if (routeMeta && typeof routeMeta.pagePpr === "boolean") {
               metaObj.pagePpr = routeMeta.pagePpr;
             }

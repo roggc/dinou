@@ -7,6 +7,7 @@ import fs from "node:fs";
 
 const DEFAULT_REMOTE_STORAGE_TIMEOUT_MS = 5000;
 const DINOU_RAW_BUFFER = Symbol.for("dinou.storageRawBuffer");
+const DINOU_ETAG = Symbol.for("dinou.storageEtag");
 
 function resolveStorageTimeoutMs(explicitTimeout) {
   if (explicitTimeout === false || explicitTimeout === 0) {
@@ -743,6 +744,9 @@ class FileSystemStorage extends StorageAdapter {
     } catch (e) {}
     const result = { content, metadata };
     result[DINOU_RAW_BUFFER] = rawBuffer;
+    if (metadata && typeof metadata.etag === "string" && metadata.etag) {
+      result[DINOU_ETAG] = metadata.etag;
+    }
     return result;
   }
 
@@ -1444,6 +1448,12 @@ class MemoryStorage extends StorageAdapter {
     ) {
       result[DINOU_RAW_BUFFER] = item.content;
     }
+    if (item.etag) {
+      result[DINOU_ETAG] = item.etag;
+    } else if (item.metadata && typeof item.metadata.etag === "string" && item.metadata.etag) {
+      item.etag = item.metadata.etag;
+      result[DINOU_ETAG] = item.etag;
+    }
     return result;
   }
 
@@ -1457,7 +1467,15 @@ class MemoryStorage extends StorageAdapter {
   async set(key, content, metadata = null) {
     this._unmarkDeleted(key);
     const cleanKey = this._cleanKey(key);
-    const entry = { content, metadata, rawBuffer: null };
+    const entry = {
+      content,
+      metadata,
+      rawBuffer: null,
+      etag:
+        metadata && typeof metadata === "object" && typeof metadata.etag === "string" && metadata.etag
+          ? metadata.etag
+          : null,
+    };
     this.store.set(cleanKey, entry);
     if (cleanKey.startsWith("slots/")) {
       this._updateSlotTagIndex(cleanKey, content, metadata);
@@ -2430,6 +2448,7 @@ async function readDist2Fallback(storage, key, knownTags = []) {
 export {
   DEFAULT_REMOTE_STORAGE_TIMEOUT_MS,
   DINOU_RAW_BUFFER,
+  DINOU_ETAG,
   withStorageTimeout,
   StorageAdapter,
   FileSystemStorage,
@@ -2445,6 +2464,7 @@ export {
 export default {
   DEFAULT_REMOTE_STORAGE_TIMEOUT_MS,
   DINOU_RAW_BUFFER,
+  DINOU_ETAG,
   withStorageTimeout,
   StorageAdapter,
   FileSystemStorage,
