@@ -32,6 +32,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   - Under RFC 9111, `no-cache` keeps instant revalidation freshness after `revalidatePage()` / `revalidateLayout()` / `revalidateTag()` / `revalidatePath()`, enables `0`-byte `304 Not Modified` conditional reloads (`F5` / CDN origin revalidation), and restores browser `bfcache` eligibility on public static/ISR pages.
   - Custom `Cache-Control` headers set by plugins/routes (e.g. `public, max-age=60, stale-while-revalidate=300`) continue to be preserved untouched while also receiving the precomputed `ETag` (unless the custom header includes `no-store`). All non-eligible routes (dynamic SSR, PPR, CSP nonce, `Set-Cookie`, non-`200`, dev mode, or `htmlEtag: false`) keep `Cache-Control: no-store, no-cache, must-revalidate`.
 
+### Fixed
+
+- **Stale client router `pageCache` / `layoutCache` on cross-route Dev HMR `rsc-update` (`dinou/esbuild/react-refresh/esm-hmr/client.js`, `dinou/rollup/react-refresh/esm-hmr/client.js`, `dinou/core/client-webpack.jsx`)**:
+  - In `dinou dev` (Esbuild, Rollup, and Webpack), editing a Server Component on a previously visited or hover-prefetched route while viewing another route no longer leaves stale Flight payloads cached in `pageCache`: all three HMR clients now invoke `window.__DINOU_INVALIDATE_CLIENT_CACHE__({ allPages: true, allLayouts: refreshLayout })` right before `window.__DINOU_ROUTER_REFRESH__({ layout: refreshLayout })`, ensuring subsequent `<Link>` navigations immediately fetch the newly compiled Server Component without requiring a hard reload (`F5`) while preserving active layout client state on page edits.
+  - Broadened dev HMR `refreshLayout` path detection across all three bundlers to also match `layout_functions.{ts,tsx,js,jsx}` and parallel slot files under `@slot/*` directories (`/[\\/]@[^\\/]+[\\/]/i`), so both live and cross-layout-branch edits invalidate `layoutCache` and update without a full reload.
+
 ## [10.0.15] - 2026-12-07
 
 ### Fixed
