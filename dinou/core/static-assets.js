@@ -343,6 +343,59 @@ export function computeStaticEtag(stat) {
 }
 
 /**
+ * Computes a deterministic, zero-dependency RFC 9110 weak entity tag
+ * (`W/"<byteLenHex>-<hash16Hex>"`) from UTF-8 HTML bytes or string.
+ * Designed to run ONCE at write / cache-population time (never per request)
+ * and produce identical tags across Node.js, Bun, Deno, and Cloudflare Workers.
+ *
+ * @param {Buffer | Uint8Array | string | null | undefined} input
+ * @returns {string | null}
+ */
+export function computeHtmlEtag(input) {
+  if (input === null || input === undefined) {
+    return null;
+  }
+  let bytes;
+  if (typeof Buffer !== "undefined" && Buffer.isBuffer(input)) {
+    bytes = input;
+  } else if (input instanceof Uint8Array) {
+    bytes = input;
+  } else if (typeof input === "string") {
+    bytes =
+      typeof Buffer !== "undefined"
+        ? Buffer.from(input, "utf8")
+        : new TextEncoder().encode(input);
+  } else {
+    return null;
+  }
+
+  let h1 = 0x811c9dc5;
+  let h2 = 0x050c5d1f;
+  const len = bytes.byteLength;
+  for (let i = 0; i < len; i++) {
+    const b = bytes[i];
+    h1 = Math.imul(h1 ^ b, 0x01000193);
+    h2 = Math.imul(h2 ^ ((b + i) & 0xff), 0x85ebca6b);
+  }
+  // Murmur3 fmix32 final avalanche on both 32-bit lanes (64-bit digest total)
+  h1 ^= h1 >>> 16;
+  h1 = Math.imul(h1, 0x85ebca6b);
+  h1 ^= h1 >>> 13;
+  h1 = Math.imul(h1, 0xc2b2ae35);
+  h1 ^= h1 >>> 16;
+
+  h2 ^= h2 >>> 16;
+  h2 = Math.imul(h2, 0x85ebca6b);
+  h2 ^= h2 >>> 13;
+  h2 = Math.imul(h2, 0xc2b2ae35);
+  h2 ^= h2 >>> 16;
+
+  const hex1 = (h1 >>> 0).toString(16).padStart(8, "0");
+  const hex2 = (h2 >>> 0).toString(16).padStart(8, "0");
+  return `W/"${len.toString(16)}-${hex1}${hex2}"`;
+}
+
+/**
  * Evaluates an incoming HTTP `If-None-Match` header against a current `etag`
  * using RFC 9110 Section 13.1.2 weak comparison (`*`, single tag, or comma-separated
  * tag list). Fast-paths exact single-tag matches with zero intermediate array allocations.

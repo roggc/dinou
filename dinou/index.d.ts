@@ -248,6 +248,15 @@ export interface DinouConfig {
   allowISG?: boolean;
 
   /**
+   * Enable or disable precomputed weak `ETag` headers and conditional `If-None-Match` ->
+   * `304 Not Modified` responses on eligible cached SSG/ISR HTML documents.
+   * Automatically excluded for dynamic SSR, PPR, dev mode, non-200 statuses,
+   * responses with `Set-Cookie`, per-request CSP `nonce`, or explicit `Cache-Control: no-store`.
+   * @default true
+   */
+  htmlEtag?: boolean;
+
+  /**
    * Custom storage adapter for ISR / ISG page caching.
    */
   storage?: StorageAdapter;

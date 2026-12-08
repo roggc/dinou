@@ -11,6 +11,7 @@ const FormData = globalThis.FormData;
 const Blob = globalThis.Blob;
 const DINOU_RAW_BODY = Symbol.for("dinou.rawResponseBody");
 const DINOU_RAW_BUFFER = Symbol.for("dinou.storageRawBuffer");
+const DINOU_ETAG = Symbol.for("dinou.storageEtag");
 
 const isWebpack = process.env.DINOU_BUILD_TOOL === "webpack";
 const isDevelopment =
@@ -73,6 +74,8 @@ import getAssetFromManifest from "./get-asset-from-manifest.js";
 import {
   fetchCloudflareDist2Asset,
   isReservedCloudflareDist2RequestPath,
+  computeHtmlEtag,
+  isIfNoneMatchFresh,
 } from "./static-assets.js";
 import {
   handlePprResume,
@@ -1310,6 +1313,12 @@ class WebResponseBridge extends PassThrough {
     return this;
   }
 
+  removeHeader(name) {
+    if (this.headersSent) return this;
+    this.headers.delete(name);
+    return this;
+  }
+
   cookie(name, value, options = {}) {
     let cookieStr = `${name}=${encodeURIComponent(value)}`;
     if (options.path) cookieStr += `; Path=${options.path}`;
@@ -1931,6 +1940,80 @@ function finalizeHeadResponse(request, response) {
     statusText: response.statusText,
     headers: response.headers,
   });
+}
+
+function getOrComputeCachedHtmlEtag(cachedItem, metadata, cachedRawBuf = null) {
+  if (metadata && typeof metadata.etag === "string" && metadata.etag) {
+    return metadata.etag;
+  }
+  if (
+    cachedItem &&
+    typeof cachedItem[DINOU_ETAG] === "string" &&
+    cachedItem[DINOU_ETAG]
+  ) {
+    return cachedItem[DINOU_ETAG];
+  }
+  const source = cachedRawBuf || (cachedItem && cachedItem.content);
+  if (!source) return null;
+  const computed = computeHtmlEtag(source);
+  if (computed && cachedItem && typeof cachedItem === "object") {
+    cachedItem[DINOU_ETAG] = computed;
+    if (metadata && typeof metadata === "object" && !metadata.etag) {
+      metadata.etag = computed;
+    }
+  }
+  return computed;
+}
+
+function applyHtmlEtagAndConditionalResponse({
+  request,
+  rootContext,
+  bridge,
+  platformContext,
+  cfg,
+  isPprRoute,
+  effectiveStatus,
+  etag,
+}) {
+  const reqMethod = String(request?.method || "GET").toUpperCase();
+  const hasPerRequestNonce = Boolean(
+    rootContext?.cspNonce || resolveCspNonce({ request, rootContext, bridge })
+  );
+  const userCacheControl = bridge.headers.get("Cache-Control") || "";
+  const userForbidsStore = /\bno-store\b/i.test(userCacheControl);
+  const canUseHtmlEtag =
+    !isDevelopment &&
+    !platformContext?.isSSG &&
+    !isPprRoute &&
+    cfg?.htmlEtag !== false &&
+    effectiveStatus === 200 &&
+    !hasPerRequestNonce &&
+    !userForbidsStore &&
+    bridge.cookies.length === 0 &&
+    !bridge.headers.has("Set-Cookie") &&
+    (reqMethod === "GET" || reqMethod === "HEAD");
+
+  if (canUseHtmlEtag) {
+    if (!bridge.headers.has("Cache-Control")) {
+      bridge.setHeader("Cache-Control", "no-cache");
+    }
+    const effectiveEtag = bridge.headers.get("ETag") || etag;
+    if (effectiveEtag) {
+      if (!bridge.headers.has("ETag")) {
+        bridge.setHeader("ETag", effectiveEtag);
+      }
+      const ifNoneMatch = request?.headers?.get?.("if-none-match");
+      if (ifNoneMatch && isIfNoneMatchFresh(ifNoneMatch, effectiveEtag)) {
+        bridge.status(304);
+        bridge.removeHeader("Content-Length");
+        bridge.end();
+        return bridge.toResponse();
+      }
+    }
+  } else if (!bridge.headers.has("Cache-Control")) {
+    bridge.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
+  }
+  return null;
 }
 
 function reviveReactFormBoundValue(val) {
@@ -5301,10 +5384,22 @@ async function handleRequestInner(request, platformContext = {}, cspNonceHolder 
                     cachedItem.metadata?.generatedAt,
                   generatedAt: leafLayout.generatedAt,
                 };
+                const recomposedEtag =
+                  !isPprRoute && (updatedMeta.status || 200) === 200
+                    ? computeHtmlEtag(recomposedHtml)
+                    : null;
+                if (recomposedEtag) {
+                  updatedMeta.etag = recomposedEtag;
+                } else {
+                  delete updatedMeta.etag;
+                }
                 cachedItem = {
                   content: recomposedHtml,
                   metadata: updatedMeta,
                 };
+                if (recomposedEtag) {
+                  cachedItem[DINOU_ETAG] = recomposedEtag;
+                }
                 await storage.set(metaKey, JSON.stringify(updatedMeta));
                 await storage.set(htmlKey, recomposedHtml, updatedMeta);
                 if (isPprRoute) {
@@ -5596,10 +5691,12 @@ async function handleRequestInner(request, platformContext = {}, cspNonceHolder 
                 } catch (e) {}
 
                 const nextGenAt = Math.max(Date.now(), Number(metadata.generatedAt || 0) + 1);
+                const nextEtag = computeHtmlEtag(htmlText);
                 const updatedMeta = {
                   status: 200,
                   revalidate: metadata.revalidate || 3,
                   generatedAt: nextGenAt,
+                  ...(nextEtag ? { etag: nextEtag } : {}),
                   ...(Array.isArray(metadata.tags) ? { tags: metadata.tags } : {}),
                   ...(context._slotTags && context._slotTags.size > 0
                     ? { slotTags: Array.from(context._slotTags) }
@@ -5651,10 +5748,12 @@ async function handleRequestInner(request, platformContext = {}, cspNonceHolder 
                   `window.__DINOU_BUILD_ID__ = "${nextGenAt}"`
                 );
 
+                const nextEtag = computeHtmlEtag(html);
                 const updatedMeta = {
                   status: 200,
                   revalidate: metadata.revalidate || 3,
                   generatedAt: nextGenAt,
+                  ...(nextEtag ? { etag: nextEtag } : {}),
                   ...(Array.isArray(metadata.tags) ? { tags: metadata.tags } : {}),
                   ...(context._slotTags && context._slotTags.size > 0
                     ? { slotTags: Array.from(context._slotTags) }
@@ -5705,9 +5804,6 @@ async function handleRequestInner(request, platformContext = {}, cspNonceHolder 
       }
 
       bridge.setHeader("Content-Type", "text/html; charset=utf-8");
-      if (!bridge.headers.has("Cache-Control")) {
-        bridge.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
-      }
       if (!bridge._explicitStatusSet) {
         bridge.status(metadata.status || 200);
       }
@@ -5718,6 +5814,20 @@ async function handleRequestInner(request, platformContext = {}, cspNonceHolder 
           cachedItem[DINOU_RAW_BUFFER] instanceof Uint8Array)
           ? cachedItem[DINOU_RAW_BUFFER]
           : null;
+      const htmlEtag = getOrComputeCachedHtmlEtag(cachedItem, metadata, cachedRawBuf);
+      const conditional304 = applyHtmlEtagAndConditionalResponse({
+        request,
+        rootContext,
+        bridge,
+        platformContext,
+        cfg,
+        isPprRoute: Boolean(metadata.ppr || isPprConfig),
+        effectiveStatus: bridge.statusCode,
+        etag: htmlEtag,
+      });
+      if (conditional304) {
+        return conditional304;
+      }
       if (isHeadRequest) {
         const ce = (bridge.headers.get("content-encoding") || "")
           .trim()
@@ -7115,6 +7225,14 @@ async function handleRequestInner(request, platformContext = {}, cspNonceHolder 
                       );
                     }
                   }
+                  if (!genMeta.ppr && !isError && (genMeta.status || 200) === 200) {
+                    const computedEtag = computeHtmlEtag(fullHtml);
+                    if (computedEtag) {
+                      genMeta.etag = computedEtag;
+                    }
+                  } else {
+                    delete genMeta.etag;
+                  }
                   if (pageRscText) {
                     await storage.set(pageRscKey, pageRscText);
                   }
@@ -7241,6 +7359,14 @@ async function handleRequestInner(request, platformContext = {}, cspNonceHolder 
                 type: "html",
                 html: fullHtml,
                 status: genMeta.status,
+                etag:
+                  !dynamicState.value &&
+                  !genMeta.ppr &&
+                  !isError &&
+                  (genMeta.status || 200) === 200 &&
+                  typeof genMeta.etag === "string"
+                    ? genMeta.etag
+                    : null,
                 headers: new Headers(bridge.headers),
                 cookies: [...bridge.cookies],
               };
@@ -7322,15 +7448,30 @@ async function handleRequestInner(request, platformContext = {}, cspNonceHolder 
         }
       }
       bridge.setHeader("Content-Type", "text/html; charset=utf-8");
-      if (!bridge.headers.has("Cache-Control")) {
-        bridge.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
-      }
       if (
         !bridge._explicitStatusSet ||
         result.status === 404 ||
         result.status === 500
       ) {
         bridge.status(result.status || 200);
+      }
+
+      if (result.type === "html" && result.etag) {
+        const conditional304 = applyHtmlEtagAndConditionalResponse({
+          request,
+          rootContext,
+          bridge,
+          platformContext,
+          cfg,
+          isPprRoute: Boolean(isPprConfig),
+          effectiveStatus: bridge.statusCode,
+          etag: result.etag,
+        });
+        if (conditional304) {
+          return conditional304;
+        }
+      } else if (!bridge.headers.has("Cache-Control")) {
+        bridge.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
       }
 
       if (result.type === "stream") {

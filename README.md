@@ -1,7 +1,7 @@
 # Dinou
 
 [![Documentation](https://img.shields.io/badge/docs-dinou.dev-blue?style=flat-square)](https://dinou.dev)
-[![Version](https://img.shields.io/badge/version-10.0.15-orange?style=flat-square)](https://www.npmjs.com/package/dinou)
+[![Version](https://img.shields.io/badge/version-10.1.0-orange?style=flat-square)](https://www.npmjs.com/package/dinou)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg?style=flat-square)](./LICENSE.md)
 
 **The Ejectable Full-Stack React 19 Framework.**
@@ -411,9 +411,15 @@ export default defineConfig({
   reactStrictMode: true,       // Default: true (dev only)
   ppr: false,                  // Global PPR default per segment (overridable in page_functions / layout_functions)
   allowISG: true,              // Global ISG default for dynamic segments (set false for strict SSG-only 404 mode)
+  htmlEtag: true,              // Default: true (precomputed weak ETag + 304 Not Modified on cached SSG/ISR HTML; false restores no-store)
   assetExtensions: ["glb"],    // Optional extra static binary/media extensions (auto-typed by dinou typegen)
   setupFiles: ["@/polyfills"], // Runs once at Line 1 before modules load (supports tsconfig aliases)
   // storage: new RedisStorage(redisClient, { prefix: "dinou:", hydrateFromDisk: true }),
+  security: {                  // Optional HTTP & Server Function hardening (CSRF Origin & body limits)
+    trustProxy: false,         // Trust X-Forwarded-Host behind a trusted reverse proxy (or DINOU_TRUST_PROXY=true)
+    allowedOrigins: [],        // Additional allowed origins/hosts for POST /____server_function____
+    maxServerFunctionBodyBytes: 1_048_576, // Incoming body limit in bytes (default: 1 MB JSON / 10 MB multipart)
+  },
   plugins: [
     {
       name: "auth-and-webhooks",
@@ -506,7 +512,7 @@ By default, Dinou runs in **Vendorized Mode**, resolving 31 pre-compiled zero-dr
 | `getContext` | Function (Server) | Returns `{ req, res, env, ctx, ...custom }` (`RequestContextStore`) from `AsyncLocalStorage` |
 | `noDynamic` | Function (Server) | Opts enclosing `<Suspense>` out of becoming a Dynamic PPR Hole on `ppr = true` routes |
 | `defineConfig` | Function | Type-safe helper for `dinou.config.{ts,mjs,js,cjs}` |
-| `PageProps<T, P>`, `LayoutProps<T, P>`, `SlotProps<T>`, `ErrorProps<T>`, `NotFoundProps<T, P>`, `PageFunctions<T, P>`, `LayoutFunctions<T, P>`, `RouteSegmentConfig`, `PPRConfig`, `StaticPathItem`, `StaticPathsResult`, `RouteParams<T>`, `LayoutParams<T>`, `LayoutSlots<T>`, `SlotParams<T>`, `ErrorParams<T>`, `DinouRoute`, `DinouLinkTarget`, `DinouFromRoute`, `DinouRoutePattern`, `DinouLayoutPattern`, `DinouSlotPattern`, `DinouErrorPattern`, `DinouNotFoundPattern`, `DinouSegmentPattern`, `DinouRouter`, `CleanRoutePath`, `ExtractRouteParams`, `ExtractSegmentParam`, `LinkProps`, `ScopedLinkProps`, `ScopedLinkComponent`, `ScopedUseRouterHook`, `ClientRedirectProps`, `NavigationOptions`, `DinouEnv`, `RequestContextStore`, `ResponseProxy`, `CookieOptions`, `Query`, `Cookies`, `Headers`, `DinouConfig`, `DinouPlugin`, `ServerHookContext`, `NodeMiddleware` | TypeScript Types | Complete compile-time routing, segment prop, slot, relative navigation, context, env, and plugin types |
+| `PageProps<T, P>`, `LayoutProps<T, P>`, `SlotProps<T>`, `ErrorProps<T>`, `NotFoundProps<T, P>`, `PageFunctions<T, P>`, `LayoutFunctions<T, P>`, `RouteSegmentConfig`, `PPRConfig`, `StaticPathItem`, `StaticPathsResult`, `RouteParams<T>`, `LayoutParams<T>`, `LayoutSlots<T>`, `SlotParams<T>`, `ErrorParams<T>`, `DinouRoute`, `DinouLinkTarget`, `DinouFromRoute`, `DinouRoutePattern`, `DinouLayoutPattern`, `DinouSlotPattern`, `DinouErrorPattern`, `DinouNotFoundPattern`, `DinouSegmentPattern`, `DinouRouter`, `CleanRoutePath`, `ExtractRouteParams`, `ExtractSegmentParam`, `LinkProps`, `ScopedLinkProps`, `ScopedLinkComponent`, `ScopedUseRouterHook`, `ClientRedirectProps`, `NavigationOptions`, `DinouEnv`, `RequestContextStore`, `ResponseProxy`, `CookieOptions`, `Query`, `Cookies`, `Headers`, `DinouConfig`, `DinouSecurityConfig`, `DinouPlugin`, `ServerHookContext`, `NodeMiddleware` | TypeScript Types | Complete compile-time routing, segment prop, slot, relative navigation, context, env, and plugin types |
 
 ### Contextual Virtual Module `"./dinou"` (Inside `src/` Route & `@slot` Folders, or `"../dinou"` from Nested `components/`)
 | Export | Kind | Description |

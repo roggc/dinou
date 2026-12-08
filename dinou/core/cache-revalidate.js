@@ -34,7 +34,10 @@ import {
   composeLayoutChainFromOwnFragments,
   hydrateActiveChainPpr,
 } from "./layout-composition.js";
-import { fetchCloudflareDist2Asset } from "./static-assets.js";
+import {
+  fetchCloudflareDist2Asset,
+  computeHtmlEtag,
+} from "./static-assets.js";
 import {
   injectInlineRscIntoHtmlString,
   stripInlineRscFromHtmlString,
@@ -1446,6 +1449,61 @@ async function revalidatePage(reqPath, internalOptions = {}) {
       });
     }
 
+    // Prepare final HTML (including inline RSC) and its precomputed weak ETag BEFORE
+    // committing metadata.json so causal commit order is preserved and metadata.json
+    // + index.html carry identical, up-to-date ETags across all storage adapters.
+    let finalHtmlToWrite = "";
+    if (newHtml && !hasDynamicLayoutInChain) {
+      finalHtmlToWrite = newHtml;
+      if (!isRoutePpr) {
+        const inlinePageRsc =
+          finalPageRscToWrite || (!hasActiveLayoutChain ? finalFullRscToWrite : "");
+        const canInjectInlineRsc = Boolean(
+          inlinePageRsc && (!hasActiveLayoutChain || activeLayoutRscText)
+        );
+        if (canInjectInlineRsc) {
+          const effPageReval =
+            currentMeta.pageRevalidate !== undefined && currentMeta.pageRevalidate !== null
+              ? currentMeta.pageRevalidate
+              : currentMeta.revalidate;
+          finalHtmlToWrite = injectInlineRscIntoHtmlString(
+            finalHtmlToWrite,
+            hasActiveLayoutChain ? activeLayoutRscText : "",
+            inlinePageRsc,
+            hasActiveLayoutChain,
+            {
+              pageCacheMode: "static",
+              layoutCacheMode: "static",
+              pageRevalidate:
+                typeof effPageReval === "number" && effPageReval >= 1
+                  ? effPageReval
+                  : null,
+              layoutRevalidate:
+                typeof layoutMinRevalidate === "number" && layoutMinRevalidate >= 1
+                  ? layoutMinRevalidate
+                  : null,
+            },
+            { replaceExisting: !didRenderNewHtml }
+          );
+        } else if (!didRenderNewHtml) {
+          finalHtmlToWrite = stripInlineRscFromHtmlString(finalHtmlToWrite);
+        }
+        const computedEtag =
+          (currentMeta.status || 200) === 200
+            ? computeHtmlEtag(finalHtmlToWrite)
+            : null;
+        if (computedEtag) {
+          currentMeta.etag = computedEtag;
+        } else {
+          delete currentMeta.etag;
+        }
+      } else {
+        delete currentMeta.etag;
+      }
+    } else {
+      delete currentMeta.etag;
+    }
+
     // Causal commit order to guarantee zero hydration mismatch (#418) under concurrent ISR reads:
     // 1. _old snapshot already committed above (so buildId < currentGeneratedAt resolves T_prev)
     // 2. metadata.json advances currentGeneratedAt to commitGenTime (routing T_prev clients to _old)
@@ -1471,46 +1529,13 @@ async function revalidatePage(reqPath, internalOptions = {}) {
       }
     } catch (e) {}
 
-    if (newHtml && !hasDynamicLayoutInChain) {
-      if (!isRoutePpr) {
-        const inlinePageRsc = finalPageRscToWrite || (!hasActiveLayoutChain ? finalFullRscToWrite : "");
-        const canInjectInlineRsc = Boolean(
-          inlinePageRsc && (!hasActiveLayoutChain || activeLayoutRscText)
-        );
-        if (canInjectInlineRsc) {
-          const effPageReval =
-            currentMeta.pageRevalidate !== undefined && currentMeta.pageRevalidate !== null
-              ? currentMeta.pageRevalidate
-              : currentMeta.revalidate;
-          newHtml = injectInlineRscIntoHtmlString(
-            newHtml,
-            hasActiveLayoutChain ? activeLayoutRscText : "",
-            inlinePageRsc,
-            hasActiveLayoutChain,
-            {
-              pageCacheMode: "static",
-              layoutCacheMode: "static",
-              pageRevalidate:
-                typeof effPageReval === "number" && effPageReval >= 1
-                  ? effPageReval
-                  : null,
-              layoutRevalidate:
-                typeof layoutMinRevalidate === "number" && layoutMinRevalidate >= 1
-                  ? layoutMinRevalidate
-                  : null,
-            },
-            { replaceExisting: !didRenderNewHtml }
-          );
-        } else if (!didRenderNewHtml) {
-          newHtml = stripInlineRscFromHtmlString(newHtml);
-        }
-      }
-      await storage.set(htmlKey, newHtml, currentMeta);
+    if (finalHtmlToWrite) {
+      await storage.set(htmlKey, finalHtmlToWrite, currentMeta);
       if (isRoutePpr) {
-        await storage.set(shellHtmlKey, newHtml, currentMeta);
+        await storage.set(shellHtmlKey, finalHtmlToWrite, currentMeta);
       }
       if (cleanPathKey) {
-        await storage.set(cleanPathKey, newHtml, currentMeta);
+        await storage.set(cleanPathKey, finalHtmlToWrite, currentMeta);
       }
     }
 

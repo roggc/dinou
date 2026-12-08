@@ -164,9 +164,16 @@ socket.addEventListener("message", ({ data: _data }) => {
       const refreshLayout = Boolean(
         data.layout ||
           (data.path &&
-            (/(?:^|[\\/])layout\.[jt]sx?$/i.test(data.path) ||
+            (/(?:^|[\\/])layout(?:_functions)?\.[jt]sx?$/i.test(data.path) ||
+              /[\\/]@[^\\/]+[\\/]/i.test(data.path) ||
               /\.module\.css$/i.test(data.path)))
       );
+      if (typeof window.__DINOU_INVALIDATE_CLIENT_CACHE__ === "function") {
+        window.__DINOU_INVALIDATE_CLIENT_CACHE__({
+          allPages: true,
+          allLayouts: refreshLayout,
+        });
+      }
       window.__DINOU_ROUTER_REFRESH__({ layout: refreshLayout });
       return;
     }

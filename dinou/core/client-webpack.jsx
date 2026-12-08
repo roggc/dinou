@@ -2317,9 +2317,16 @@ if (
               const refreshLayout = Boolean(
                 msg.layout ||
                   (msg.path &&
-                    (/(?:^|[\\/])layout\.[jt]sx?$/i.test(msg.path) ||
+                    (/(?:^|[\\/])layout(?:_functions)?\.[jt]sx?$/i.test(msg.path) ||
+                      /[\\/]@[^\\/]+[\\/]/i.test(msg.path) ||
                       /\.module\.css$/i.test(msg.path)))
               );
+              if (typeof window.__DINOU_INVALIDATE_CLIENT_CACHE__ === "function") {
+                window.__DINOU_INVALIDATE_CLIENT_CACHE__({
+                  allPages: true,
+                  allLayouts: refreshLayout,
+                });
+              }
               window.__DINOU_ROUTER_REFRESH__({ layout: refreshLayout });
             } else {
               window.location.reload();
