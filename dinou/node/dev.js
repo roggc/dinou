@@ -26,7 +26,7 @@ import path from "node:path";
 import fs from "node:fs";
 import crypto from "node:crypto";
 import chokidarModule from "#chokidar";
-import { createRequire } from "node:module";
+import { createRequire, builtinModules } from "node:module";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { Readable } from "node:stream";
 import {
@@ -1104,8 +1104,18 @@ globalThis.__DINOU_LAYOUTS__ = ${JSON.stringify(discoveredLayouts)};
   const rscEntryContent = `// Auto-generated RSC Engine entry for Dev (Dual-Bundle)
 import "./env-setup.mjs";
 import "./route-modules.mjs";
+import React from "react";
 import * as edgeRenderer from "react-server-dom-webpack/server.edge";
-globalThis.__DINOU_EDGE_RENDERER__ = edgeRenderer;
+const reactServerInternals =
+  React?.__SERVER_INTERNALS_DO_NOT_USE_OR_WARN_USERS_THEY_CANNOT_UPGRADE || null;
+if (
+  !globalThis.__DINOU_EDGE_RENDERER__ ||
+  (reactServerInternals &&
+    globalThis.__DINOU_EDGE_RENDERER_REACT_INTERNALS__ !== reactServerInternals)
+) {
+  globalThis.__DINOU_EDGE_RENDERER__ = edgeRenderer;
+  globalThis.__DINOU_EDGE_RENDERER_REACT_INTERNALS__ = reactServerInternals;
+}
 export { handleRequest } from "${dinouDirSlash}/core/handler.js";
 `;
   fs.writeFileSync(path.join(devDir, "rsc-entry.mjs"), rscEntryContent, "utf8");
@@ -1436,6 +1446,93 @@ const serverTsconfigAliasesPlugin = esbuildTsconfigAliasesPlugin({
 });
 
 const resolvePkgCache = new Map();
+const pkgDirLookupCache = new Map();
+const pkgReactUsageCache = new Map();
+const builtinModuleSet = new Set(builtinModules);
+
+function extractBarePackageName(specifier) {
+  if (!specifier || typeof specifier !== "string") return null;
+  if (specifier.startsWith("@")) {
+    const parts = specifier.split("/");
+    return parts.length >= 2 ? `${parts[0]}/${parts[1]}` : null;
+  }
+  return specifier.split("/")[0] || null;
+}
+
+function findNodeModulePackageDir(pkgName, startDir) {
+  if (!pkgName) return null;
+  const start = path.resolve(startDir || projectRoot);
+  const cacheKey = `${pkgName}::${start}`;
+  if (pkgDirLookupCache.has(cacheKey)) {
+    return pkgDirLookupCache.get(cacheKey);
+  }
+  let dir = start;
+  while (true) {
+    const candidate = path.join(dir, "node_modules", pkgName);
+    try {
+      if (fs.existsSync(path.join(candidate, "package.json"))) {
+        const resolved = path.resolve(candidate);
+        pkgDirLookupCache.set(cacheKey, resolved);
+        return resolved;
+      }
+    } catch (e) {}
+    const parent = path.dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
+  }
+  pkgDirLookupCache.set(cacheKey, null);
+  return null;
+}
+
+function hasReactServerCondition(exportsField) {
+  if (!exportsField || typeof exportsField !== "object") return false;
+  if ("react-server" in exportsField) return true;
+  for (const val of Object.values(exportsField)) {
+    if (hasReactServerCondition(val)) return true;
+  }
+  return false;
+}
+
+function packageNeedsRscBundling(pkgDir) {
+  if (!pkgDir) return false;
+  // 1. Package contains any known "use client" module (including internal submodules
+  //    in hybrid RSC+RCC packages whose top-level entry is not a client module).
+  if (knownClientFiles && knownClientFiles.size > 0) {
+    const prefix =
+      process.platform === "win32"
+        ? (pkgDir + path.sep).toLowerCase()
+        : pkgDir + path.sep;
+    for (const cf of knownClientFiles) {
+      const cmp = process.platform === "win32" ? cf.toLowerCase() : cf;
+      if (cmp.startsWith(prefix)) {
+        return true;
+      }
+    }
+  }
+  // 2. Package uses React or exposes a "react-server" condition: must be bundled into
+  //    ctxA so its `react` imports bind to ctxA's bundled react-server runtime instead
+  //    of Node's external client `react`.
+  if (pkgReactUsageCache.has(pkgDir)) {
+    return pkgReactUsageCache.get(pkgDir);
+  }
+  let usesReact = false;
+  try {
+    const pkgJson = JSON.parse(
+      fs.readFileSync(path.join(pkgDir, "package.json"), "utf8")
+    );
+    usesReact = Boolean(
+      pkgJson.dependencies?.react ||
+        pkgJson.dependencies?.["react-dom"] ||
+        pkgJson.peerDependencies?.react ||
+        pkgJson.peerDependencies?.["react-dom"] ||
+        pkgJson.optionalDependencies?.react ||
+        pkgJson.optionalDependencies?.["react-dom"] ||
+        hasReactServerCondition(pkgJson.exports)
+    );
+  } catch (e) {}
+  pkgReactUsageCache.set(pkgDir, usesReact);
+  return usesReact;
+}
 
 function createDevExternalPackagesPlugin(isRsc = true) {
   return {
@@ -1507,9 +1604,27 @@ function createDevExternalPackagesPlugin(isRsc = true) {
         ) {
           return null;
         }
-        // 7. Client components from node_modules:
-        // In RSC (ctxA), client components need to be intercepted by clientReferencesPlugin to create the proxy.
+        // 7. React-dependent & client-boundary packages from node_modules:
+        // In RSC (ctxA), packages that contain "use client" modules (even internal submodules)
+        // or depend on React must stay bundled so clientReferencesPlugin creates proxies and
+        // React imports resolve under the "react-server" condition.
         if (isRsc) {
+          if (
+            args.path.startsWith("node:") ||
+            builtinModuleSet.has(args.path)
+          ) {
+            return { path: args.path, external: true };
+          }
+          const pkgName = extractBarePackageName(args.path);
+          if (pkgName) {
+            const pkgDir = findNodeModulePackageDir(
+              pkgName,
+              args.resolveDir || projectRoot
+            );
+            if (pkgDir && packageNeedsRscBundling(pkgDir)) {
+              return null;
+            }
+          }
           try {
             const cacheKey = `${args.path}::${args.resolveDir || projectRoot}`;
             let resolved = resolvePkgCache.get(cacheKey);
