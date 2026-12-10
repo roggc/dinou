@@ -32,9 +32,58 @@ const LOCKFILE_CANDIDATES = [
 ];
 const MAX_WILDCARD_DEPTH = 3;
 const MAX_WILDCARD_FILES_PER_PATTERN = 500;
+const MAX_IMPORT_GRAPH_FILES = 300;
+const RESOLVE_EXTENSIONS = [".js", ".mjs", ".cjs", ".jsx", ".ts", ".tsx"];
+const RELATIVE_IMPORT_RE =
+  /(?:(?:import|export)\s+(?:[^'"]*?\s+from\s+)?|import\s*\(|require\s*\(\s*)(['"])(\.\.?\/[^'"]+)\1/g;
 
 function isClientCandidateFileName(fileName) {
   return CLIENT_MODULE_EXT_RE.test(fileName) && !DTS_EXT_RE.test(fileName);
+}
+
+function extractRelativeSpecifiers(code) {
+  const specifiers = new Set();
+  if (typeof code !== "string" || !code) return specifiers;
+  RELATIVE_IMPORT_RE.lastIndex = 0;
+  let match;
+  while ((match = RELATIVE_IMPORT_RE.exec(code)) !== null) {
+    const spec = match[2];
+    if (spec && (spec.startsWith("./") || spec.startsWith("../"))) {
+      specifiers.add(spec);
+    }
+  }
+  return specifiers;
+}
+
+function resolveRelativeModuleFile(fromFile, specifier, resolvedDepDir) {
+  const cleanSpec = specifier.split(/[?#]/)[0];
+  if (!cleanSpec) return null;
+  const basePath = path.resolve(path.dirname(fromFile), cleanSpec);
+  const candidates = [basePath];
+  if (!CLIENT_MODULE_EXT_RE.test(basePath)) {
+    for (const ext of RESOLVE_EXTENSIONS) {
+      candidates.push(basePath + ext);
+    }
+    for (const ext of RESOLVE_EXTENSIONS) {
+      candidates.push(path.join(basePath, "index" + ext));
+    }
+  }
+  for (const candidate of candidates) {
+    const resolved = path.resolve(candidate);
+    if (
+      resolved !== resolvedDepDir &&
+      !resolved.startsWith(resolvedDepDir + path.sep)
+    ) {
+      continue;
+    }
+    if (!isClientCandidateFileName(path.basename(resolved))) continue;
+    try {
+      if (fs.statSync(resolved).isFile()) {
+        return resolved;
+      }
+    } catch (e) {}
+  }
+  return null;
 }
 
 function addWildcardExportCandidates(depDir, expPattern, candidateFiles) {
@@ -105,7 +154,7 @@ function addWildcardExportCandidates(depDir, expPattern, candidateFiles) {
 }
 
 function computeDepsCacheSignature(projectRoot) {
-  const parts = ["v3"];
+  const parts = ["v4"];
   for (const name of LOCKFILE_CANDIDATES) {
     const filePath = path.resolve(projectRoot, name);
     try {
@@ -169,12 +218,36 @@ function scanDependencyForClientComponents(depDir, clientFiles, useClientRegex) 
     }
   } catch (e) {}
 
-  for (const filePath of candidateFiles) {
+  const resolvedDepDir = path.resolve(depDir);
+  const queue = Array.from(candidateFiles).map((f) => path.resolve(f));
+  const visited = new Set();
+
+  while (queue.length > 0 && visited.size < MAX_IMPORT_GRAPH_FILES) {
+    const filePath = queue.shift();
+    if (!filePath || visited.has(filePath)) continue;
+    visited.add(filePath);
     if (!fs.existsSync(filePath)) continue;
     try {
+      const stat = fs.statSync(filePath);
+      if (!stat.isFile()) continue;
       const content = fs.readFileSync(filePath, "utf8");
-      if (useClientRegex.test(content.trim()) && isSupportedClientModule(filePath, content)) {
-        clientFiles.add(path.resolve(filePath));
+      if (
+        useClientRegex.test(content.trim()) &&
+        isSupportedClientModule(filePath, content)
+      ) {
+        clientFiles.add(filePath);
+        // Once a "use client" boundary is found, its internal imports are already client-side.
+        continue;
+      }
+      // Follow bounded relative imports to discover internal "use client" submodules
+      // inside hybrid RSC+RCC packages (e.g. index.js -> enhanced-suspense.js -> e-s-client-component.js).
+      const relSpecs = extractRelativeSpecifiers(content);
+      for (const spec of relSpecs) {
+        if (visited.size + queue.length >= MAX_IMPORT_GRAPH_FILES * 2) break;
+        const target = resolveRelativeModuleFile(filePath, spec, resolvedDepDir);
+        if (target && !visited.has(target)) {
+          queue.push(target);
+        }
       }
     } catch (e) {}
   }
