@@ -5,6 +5,20 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [10.1.1] - 2026-12-10
+
+### Fixed
+
+- **Prevent `Error: Currently React only supports one RSC renderer at a time.` across incremental HMR rebuilds in `dinou dev` (`dinou/node/dev.js`)**:
+  - Updated the generated dev `rsc-entry.mjs` in `generateEntryFiles()` to track `React.__SERVER_INTERNALS_DO_NOT_USE_OR_WARN_USERS_THEY_CANNOT_UPGRADE` in `globalThis.__DINOU_EDGE_RENDERER_REACT_INTERNALS__` alongside `globalThis.__DINOU_EDGE_RENDERER__`.
+  - When a dev rebuild changes the `react-server-dom-webpack/server.edge` chunk hash (e.g., adding or removing the first/last `"use client"` or `"use server"` file under `src/`) while Node's ESM cache reuses the unchanged `react.react-server` chunk, Dinou now preserves the existing renderer bound to that `ReactSharedInternalsServer` singleton instead of overwriting it with a second `DefaultAsyncDispatcher` instance, and swaps cleanly if the `react.react-server` chunk itself reloads.
+- **Discover internal `"use client"` submodules inside hybrid RSC+RCC third-party packages (`dinou/core/scan-dependency-components.js`)**:
+  - Extended `scanDependencyForClientComponents()` with a bounded relative-import BFS (`MAX_IMPORT_GRAPH_FILES = 300`) using `extractRelativeSpecifiers()` and `resolveRelativeModuleFile()` starting from package entry points (`main`, `module`, `exports`, and root files), confined strictly within each package directory and halting traversal once a `"use client"` boundary is reached.
+  - Bumped `computeDepsCacheSignature()` from `"v3"` to `"v4"` so existing `.dinou/deps-client-cache.json` caches automatically invalidate and rescan, ensuring nested client boundaries in hybrid libraries (such as `react-enhanced-suspense` v6) are registered across all bundlers and targets (Dev, Esbuild, Rollup, Webpack, Node, Bun, Deno, and Cloudflare).
+- **Bundle React-dependent and hybrid RSC+RCC `node_modules` packages in the dev RSC context (`dinou/node/dev.js`)**:
+  - Updated `createDevExternalPackagesPlugin(true)` with `extractBarePackageName()`, `findNodeModulePackageDir()`, `hasReactServerCondition()`, and `packageNeedsRscBundling()` (backed by `pkgDirLookupCache`, `pkgReactUsageCache`, and `builtinModuleSet`) so packages containing any file in `knownClientFiles`, declaring `react`/`react-dom` in `dependencies`/`peerDependencies`/`optionalDependencies`, or exposing a `"react-server"` export condition stay bundled in RSC (`ctxA`) instead of being marked `external: true`.
+  - Ensures third-party React libraries in `dinou dev` resolve `react` under the `"react-server"` condition (so hooks like `use()` work in pure RSC paths) and pass internal `"use client"` submodules through `clientReferencesPlugin` to generate client reference proxies, while keeping non-React server dependencies external for fast dev rebuilds.
+
 ## [10.1.0] - 2026-12-08
 
 ### Added
