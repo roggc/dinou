@@ -1797,7 +1797,8 @@ function syncSsrEngine() {
     ssrSyncTimeout = null;
   }
   const v = "?v=" + Date.now();
-  const promise = (async () => {
+  let promise;
+  promise = (async () => {
     try {
       const tB = Date.now();
       await ctxB.rebuild();
@@ -1809,11 +1810,11 @@ function syncSsrEngine() {
     } catch (err) {
       console.error("❌ [SSR Engine Rebuild Error]:", err);
       throw err;
-    } finally {
-      if (activeSsrSyncPromise === promise) activeSsrSyncPromise = null;
-      if (ssrModulePromise === promise) ssrModulePromise = null;
     }
-  })();
+  })().finally(() => {
+    if (activeSsrSyncPromise === promise) activeSsrSyncPromise = null;
+    if (ssrModulePromise === promise) ssrModulePromise = null;
+  });
   activeSsrSyncPromise = promise;
   ssrModulePromise = promise;
   return promise;
@@ -2439,7 +2440,8 @@ let activeEnvReloadPromise = null;
 
 async function triggerEnvReload(fullPath) {
   const prev = activeEnvReloadPromise;
-  const runPromise = (async () => {
+  let runPromise;
+  runPromise = (async () => {
     if (prev) {
       try {
         await prev;
@@ -2487,12 +2489,12 @@ async function triggerEnvReload(fullPath) {
       clientBundlerHandle?.broadcast?.({ type: "reload" });
     } catch (err) {
       console.error("❌ [Dinou Dev] Failed to hot-reload .env file:", err);
-    } finally {
-      if (activeEnvReloadPromise === runPromise) {
-        activeEnvReloadPromise = null;
-      }
     }
-  })();
+  })().finally(() => {
+    if (activeEnvReloadPromise === runPromise) {
+      activeEnvReloadPromise = null;
+    }
+  });
   activeEnvReloadPromise = runPromise;
   return runPromise;
 }
@@ -2552,7 +2554,8 @@ syncWatchedExternalTsconfigs();
 
 async function triggerTsconfigReload(fullPath) {
   const prev = activeTsconfigReloadPromise;
-  const runPromise = (async () => {
+  let runPromise;
+  runPromise = (async () => {
     if (prev) {
       try {
         await prev;
@@ -2606,12 +2609,12 @@ async function triggerTsconfigReload(fullPath) {
       clientBundlerHandle?.broadcast?.({ type: "reload" });
     } catch (err) {
       console.error("❌ [Dinou Dev] Failed to hot-reload path aliases:", err);
-    } finally {
-      if (activeTsconfigReloadPromise === runPromise) {
-        activeTsconfigReloadPromise = null;
-      }
     }
-  })();
+  })().finally(() => {
+    if (activeTsconfigReloadPromise === runPromise) {
+      activeTsconfigReloadPromise = null;
+    }
+  });
   activeTsconfigReloadPromise = runPromise;
   return runPromise;
 }
@@ -2647,7 +2650,8 @@ let activeConfigReloadPromise = null;
 
 async function triggerDinouConfigReload(fullPath) {
   const prev = activeConfigReloadPromise;
-  const runPromise = (async () => {
+  let runPromise;
+  runPromise = (async () => {
     if (prev) {
       try {
         await prev;
@@ -2720,12 +2724,12 @@ async function triggerDinouConfigReload(fullPath) {
       clientBundlerHandle?.broadcast?.({ type: "reload" });
     } catch (err) {
       console.error("❌ [Dinou Dev] Failed to hot-reload dinou.config:", err);
-    } finally {
-      if (activeConfigReloadPromise === runPromise) {
-        activeConfigReloadPromise = null;
-      }
     }
-  })();
+  })().finally(() => {
+    if (activeConfigReloadPromise === runPromise) {
+      activeConfigReloadPromise = null;
+    }
+  });
   activeConfigReloadPromise = runPromise;
   return runPromise;
 }
