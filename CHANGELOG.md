@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [10.1.2] - 2026-12-12
+
+### Fixed
+
+- **Fixed Temporal Dead Zone (TDZ) `ReferenceError` crash in `dinou dev` hot-reload watchers (`dinou/node/dev.js`)**:
+  - Previously, `triggerEnvReload()` bound an immediately invoked async function with `const runPromise = (async () => { ... finally { if (activeEnvReloadPromise === runPromise) activeEnvReloadPromise = null; } })();`. Because an `async` IIFE runs synchronously until its first `await`, any server-only `.env` edit (without `DINOU_PUBLIC_*` changes), no-op `.env` save (`!changed && !publicEnvChanged`), or synchronous throw before the first `await` entered `finally` before `const runPromise` was initialized—crashing the dev server with `ReferenceError: Cannot access 'runPromise' before initialization` (and risking a stale active-promise reference if settled synchronously).
+  - Refactored all four self-referencing async-IIFE cleanup blocks in `dinou/node/dev.js` (`triggerEnvReload`, `syncSsrEngine`, `triggerTsconfigReload`, and `triggerDinouConfigReload`) to declare the binding with `let` and chain `.finally(() => { ... })` outside the IIFE so active-promise cleanup always executes in a microtask after assignment, preserving resolved values, rethrown errors, and reload serialization across rapid consecutive edits.
+
 ## [10.1.1] - 2026-12-10
 
 ### Fixed
