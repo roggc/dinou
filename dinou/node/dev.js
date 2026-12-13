@@ -2451,6 +2451,9 @@ async function doRebuildBatch(changesMap) {
       await flushPendingBroadcasts();
     }
   } catch (err) {
+    pendingBroadcastReload = false;
+    pendingBroadcastStyleUpdate = false;
+    pendingBroadcastRscPaths.clear();
     stopSpinner();
     console.error("❌ [Dinou Dev] Rebuild error:", err);
     showIdleStatus();
