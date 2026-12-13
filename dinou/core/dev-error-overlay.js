@@ -110,7 +110,7 @@ function cleanClientRuntimeStack(stack) {
   return out.join("\n").trim();
 }
 
-function extractLocationFromRuntime(err, fallbackFile, fallbackLine, fallbackCol) {
+function extractLocationFromRuntime(errOrStack, fallbackFile, fallbackLine, fallbackCol) {
   const origin =
     typeof window !== "undefined" && window.location?.origin
       ? window.location.origin
@@ -132,18 +132,26 @@ function extractLocationFromRuntime(err, fallbackFile, fallbackLine, fallbackCol
     };
   }
 
-  const stack = typeof err?.stack === "string" ? err.stack : "";
+  const stack =
+    typeof errOrStack === "string"
+      ? errOrStack
+      : typeof errOrStack?.stack === "string"
+        ? errOrStack.stack
+        : "";
   if (stack) {
     for (const line of stack.split("\n")) {
       if (
         !line.includes("at ") ||
         line.includes("__hmr_client__") ||
         line.includes("dev-error-overlay") ||
-        line.includes("node_modules")
+        line.includes("node_modules") ||
+        line.includes("node:internal") ||
+        line.includes(".dinou/node-dev") ||
+        line.includes(".dinou\\node-dev")
       ) {
         continue;
       }
-      const m = line.match(/(?:https?:\/\/[^\s)]+|\/[^\s)]+):(\d+):(\d+)/);
+      const m = line.match(/(?:https?:\/\/[^\s)]+|file:\/\/\/[^\s)]+|\/[^\s)]+):(\d+):(\d+)/);
       if (m) {
         const rawUrl = m[0].slice(0, m[0].lastIndexOf(":", m[0].lastIndexOf(":") - 1));
         return {
@@ -217,10 +225,7 @@ function isNoisyRuntimeError(message, filename, stack) {
 
 function isBuiltInDinouErrorScreenVisible() {
   if (typeof document === "undefined") return false;
-  return Boolean(
-    document.title === "Dinou Dev Error" ||
-      document.querySelector('[data-dinou-dev-error-screen="true"]'),
-  );
+  return Boolean(document.querySelector('[data-dinou-dev-error-screen="true"]'));
 }
 
 let dinouOverlayKeyHandler = null;
@@ -232,13 +237,23 @@ let dinouBuildViewMode = "hidden"; // "modal" | "pill" | "hidden"
 let dinouRuntimeIssues = [];
 let dinouRuntimeActiveIndex = 0;
 let dinouRuntimeViewMode = "hidden"; // "modal" | "pill" | "hidden"
+let dinouRuntimeClearEpoch = 0;
 
 let dinouHydrationWaitTimer = null;
+let dinouInitialSsrErrorTimer = null;
 let dinouBuiltInErrorObserver = null;
 let dinouBuiltInErrorObserverTimer = null;
+let dinouPendingSlotErrorCallbacks = [];
 const dinouLoggedBuildErrorKeys = new Set();
 const dinouSeenErrorObjects = typeof WeakSet !== "undefined" ? new WeakSet() : null;
 const dinouReactReportedErrors = typeof WeakSet !== "undefined" ? new WeakSet() : null;
+
+function cancelInitialSsrErrorCheck() {
+  if (dinouInitialSsrErrorTimer !== null) {
+    clearInterval(dinouInitialSsrErrorTimer);
+    dinouInitialSsrErrorTimer = null;
+  }
+}
 
 function stopBuiltInErrorScreenObserver() {
   if (dinouBuiltInErrorObserver) {
@@ -259,7 +274,7 @@ function pruneCaughtIssuesIfBuiltInScreenVisible() {
   const prevLen = dinouRuntimeIssues.length;
   if (prevLen === 0) return true;
   dinouRuntimeIssues = dinouRuntimeIssues.filter(
-    (it) => it.kind !== "caught" && it.kind !== "uncaught",
+    (it) => it.kind !== "caught" && it.kind !== "uncaught" && it.kind !== "server",
   );
   if (dinouRuntimeIssues.length !== prevLen) {
     if (dinouRuntimeIssues.length === 0) {
@@ -404,8 +419,11 @@ function renderMinimizedPill(channel) {
     label = total === 1 ? "1 Build Error" : `${total} Build Errors`;
   } else {
     const allHydration = items.every((it) => it.kind === "hydration");
+    const allServer = items.every((it) => it.kind === "server");
     if (allHydration) {
       label = total === 1 ? "1 Hydration Warning" : `${total} Hydration Warnings`;
+    } else if (allServer) {
+      label = total === 1 ? "1 Server Error" : `${total} Server Errors`;
     } else {
       label = total === 1 ? "1 Runtime Issue" : `${total} Runtime Issues`;
     }
@@ -1018,6 +1036,9 @@ function renderModal(channel, index) {
 }
 
 export function clearDinouRuntimeIssues() {
+  dinouRuntimeClearEpoch++;
+  dinouPendingSlotErrorCallbacks = [];
+  cancelInitialSsrErrorCheck();
   stopBuiltInErrorScreenObserver();
   dinouRuntimeIssues = [];
   dinouRuntimeActiveIndex = 0;
@@ -1027,7 +1048,10 @@ export function clearDinouRuntimeIssues() {
 
 export function clearDinouBuildErrorOverlay() {
   if (typeof document === "undefined") return;
+  dinouRuntimeClearEpoch++;
+  dinouPendingSlotErrorCallbacks = [];
   cancelDinouHydrationWait();
+  cancelInitialSsrErrorCheck();
   stopBuiltInErrorScreenObserver();
   dinouBuildErrors = [];
   dinouBuildActiveIndex = 0;
@@ -1138,13 +1162,15 @@ export function reportDinouRuntimeError(errOrMessage, meta = {}) {
       ? `${errName}: ${rawMsg}`
       : rawMsg;
 
-  const rawStack = isErrObj && typeof errOrMessage.stack === "string" ? errOrMessage.stack : "";
+  const rawStack =
+    (typeof meta.stack === "string" && meta.stack) ||
+    (isErrObj && typeof errOrMessage.stack === "string" ? errOrMessage.stack : "");
   if (isNoisyRuntimeError(displayMsg, meta.filename, rawStack)) {
     return;
   }
 
   const loc = extractLocationFromRuntime(
-    isErrObj ? errOrMessage : null,
+    rawStack || (isErrObj ? errOrMessage : null),
     meta.filename,
     meta.lineno,
     meta.colno,
@@ -1157,7 +1183,12 @@ export function reportDinouRuntimeError(errOrMessage, meta = {}) {
   const kind = meta.kind || "runtime";
   const issue = {
     kind,
-    title: kind === "hydration" ? "Dinou Hydration Warning" : "Dinou Runtime Issue",
+    title:
+      kind === "hydration"
+        ? "Dinou Hydration Warning"
+        : kind === "server"
+          ? "Dinou Server Error"
+          : "Dinou Runtime Issue",
     source: meta.source || "Runtime Error",
     message: displayMsg,
     file: loc.file,
@@ -1172,8 +1203,9 @@ export function reportDinouRuntimeError(errOrMessage, meta = {}) {
     _fromWindowEvent: Boolean(meta._fromWindowEvent),
   };
 
+  const issueEpoch = dinouRuntimeClearEpoch;
   const enqueueIssue = () => {
-    if (isDinouOverlayDisabled()) return;
+    if (isDinouOverlayDisabled() || issueEpoch !== dinouRuntimeClearEpoch) return;
     if (
       meta._fromWindowEvent &&
       isErrObj &&
@@ -1183,7 +1215,7 @@ export function reportDinouRuntimeError(errOrMessage, meta = {}) {
     }
     // Skip redundant pill when Dinou's built-in red dev error screen is already rendered
     if (
-      (kind === "caught" || kind === "uncaught") &&
+      (kind === "caught" || kind === "uncaught" || kind === "server") &&
       isBuiltInDinouErrorScreenVisible()
     ) {
       return;
@@ -1218,15 +1250,35 @@ export function reportDinouRuntimeError(errOrMessage, meta = {}) {
     // SlotErrorRenderer fetches getErrorRSC() asynchronously, so Dinou's built-in
     // red dev screen (`data-dinou-dev-error-screen="true"`) may mount a few ms after
     // onCaughtError fires; observe briefly to suppress the redundant pill on mount.
-    if (kind === "caught" || kind === "uncaught") {
+    if (kind === "caught" || kind === "uncaught" || kind === "server") {
       watchForBuiltInErrorScreen();
     }
   };
 
-  // Defer onCaughtError & window events by one tick so React finishes committing
-  // either the user's custom error.tsx or Dinou's built-in red dev error screen
+  // Defer caught/server/window events by one tick (0ms) so React finishes committing
   // and claims the Error object via onCaughtError/onUncaughtError before we render.
-  if (kind === "caught" || meta._fromWindowEvent) {
+  // For caught errors while SlotErrorBoundary is suspending on /____rsc_error____,
+  // wait for SlotErrorCommitNotifier's pre-paint useLayoutEffect (zero flash, zero magic delay).
+  const runAfterSlotErrorCommit = () => {
+    if (issueEpoch !== dinouRuntimeClearEpoch) return;
+    if (typeof window !== "undefined" && window.__DINOU_SLOT_ERROR_PENDING__ === true) {
+      let ran = false;
+      const runOnce = () => {
+        if (ran) return;
+        ran = true;
+        enqueueIssue();
+      };
+      dinouPendingSlotErrorCallbacks.push(runOnce);
+      // Safety fallback in case the error RSC request is aborted and never commits
+      setTimeout(runOnce, 2500);
+      return;
+    }
+    enqueueIssue();
+  };
+
+  if (kind === "caught") {
+    setTimeout(runAfterSlotErrorCommit, 0);
+  } else if (kind === "server" || meta._fromWindowEvent) {
     setTimeout(enqueueIssue, 0);
   } else {
     enqueueIssue();
@@ -1314,9 +1366,56 @@ function installDinouRuntimeCollectors() {
       return origConsoleError.apply(this, args);
     };
   }
+
+  // 5. Initial SSR server error caught by a user's custom error.tsx / error.jsx:
+  // When SSR fails on a route that defines a custom error boundary, React hydrates
+  // the custom error UI cleanly without throwing in the browser, while handler.js
+  // exposes window.__DINOU_ERROR_MESSAGE__ / window.__DINOU_ERROR_STACK__.
+  const checkInitialSsrServerError = () => {
+    if (isDinouOverlayDisabled() || typeof window === "undefined") return;
+    if (!window.__DINOU_ERROR_MESSAGE__) return;
+    if (isBuiltInDinouErrorScreenVisible()) return;
+    const name = window.__DINOU_ERROR_NAME__ || "";
+    const msg = String(window.__DINOU_ERROR_MESSAGE__);
+    const formattedMsg =
+      name && name !== "Error" && !msg.startsWith(name) ? `${name}: ${msg}` : msg;
+    reportDinouRuntimeError(formattedMsg, {
+      kind: "server",
+      source: "Server Error (caught by error.tsx)",
+      stack: typeof window.__DINOU_ERROR_STACK__ === "string" ? window.__DINOU_ERROR_STACK__ : "",
+    });
+  };
+
+  if (typeof document !== "undefined") {
+    if (document.body?.getAttribute("data-hydrated") === "true") {
+      setTimeout(checkInitialSsrServerError, 0);
+    } else {
+      let ssrAttempts = 0;
+      dinouInitialSsrErrorTimer = setInterval(() => {
+        ssrAttempts++;
+        if (isDinouOverlayDisabled()) {
+          cancelInitialSsrErrorCheck();
+          return;
+        }
+        if (document.body?.getAttribute("data-hydrated") === "true" || ssrAttempts >= 40) {
+          cancelInitialSsrErrorCheck();
+          checkInitialSsrServerError();
+        }
+      }, 50);
+    }
+  }
 }
 
 if (typeof window !== "undefined") {
+  window.__DINOU_ON_SLOT_ERROR_COMMITTED__ = () => {
+    const cbs = dinouPendingSlotErrorCallbacks;
+    dinouPendingSlotErrorCallbacks = [];
+    for (const cb of cbs) {
+      try {
+        cb();
+      } catch (e) {}
+    }
+  };
   window.__DINOU_DEV_OVERLAY__ = {
     show: showDinouBuildErrorOverlay,
     clear: clearDinouBuildErrorOverlay,

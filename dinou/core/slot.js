@@ -214,6 +214,18 @@ function SlotErrorRenderer({ error, reset }) {
   return element;
 }
 
+function SlotErrorCommitNotifier({ children }) {
+  useLayoutEffect(() => {
+    if (process.env.NODE_ENV !== "production" && typeof window !== "undefined") {
+      window.__DINOU_SLOT_ERROR_PENDING__ = false;
+      if (typeof window.__DINOU_ON_SLOT_ERROR_COMMITTED__ === "function") {
+        window.__DINOU_ON_SLOT_ERROR_COMMITTED__();
+      }
+    }
+  });
+  return children;
+}
+
 class InnerErrorBoundary extends Component {
   constructor(props) {
     super(props);
@@ -230,7 +242,11 @@ class InnerErrorBoundary extends Component {
 
   render() {
     if (this.state.hasError) {
-      return createElement(DefaultDevError, { error: this.state.error });
+      return createElement(
+        SlotErrorCommitNotifier,
+        null,
+        createElement(DefaultDevError, { error: this.state.error }),
+      );
     }
     return this.props.children;
   }
@@ -243,6 +259,14 @@ class SlotErrorBoundary extends Component {
   }
 
   static getDerivedStateFromError(error) {
+    if (
+      process.env.NODE_ENV !== "production" &&
+      typeof window !== "undefined" &&
+      !(error && error.isDinouNavError) &&
+      !isSlotNavigationAbortError(error)
+    ) {
+      window.__DINOU_SLOT_ERROR_PENDING__ = true;
+    }
     return { hasError: true, error };
   }
 
@@ -346,8 +370,12 @@ class SlotErrorBoundary extends Component {
         createElement(
           Suspense,
           { fallback: null },
-          createElement(SlotErrorRenderer, { error: this.state.error, reset })
-        )
+          createElement(
+            SlotErrorCommitNotifier,
+            null,
+            createElement(SlotErrorRenderer, { error: this.state.error, reset }),
+          ),
+        ),
       );
     }
     return this.props.children;

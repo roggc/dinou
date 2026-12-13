@@ -4536,6 +4536,24 @@ async function handleRequestInner(request, platformContext = {}, cspNonceHolder 
                       );
                       bridge.status(500);
                       bridge.setHeader("x-dinou-has-error", "true");
+                      if (isDevelopment) {
+                        try {
+                          bridge.setHeader(
+                            "x-dinou-dev-error",
+                            encodeURIComponent(
+                              JSON.stringify({
+                                name: serializedLayoutErr.name || "Error",
+                                message:
+                                  serializedLayoutErr.message ||
+                                  "An error occurred in the Server Components render",
+                                stack: serializedLayoutErr.stack
+                                  ? String(serializedLayoutErr.stack).slice(0, 4000)
+                                  : "",
+                              }),
+                            ),
+                          );
+                        } catch (e) {}
+                      }
                     }
                   }
                 } else if (!context._hasRedirected && (overrides.size > 0 || causalBuildId !== null || isOld)) {
@@ -4611,6 +4629,24 @@ async function handleRequestInner(request, platformContext = {}, cspNonceHolder 
         bridge.status(500);
         bridge.setHeader("Content-Type", "text/x-component");
         bridge.setHeader("x-dinou-has-error", "true");
+        if (isDevelopment) {
+          try {
+            bridge.setHeader(
+              "x-dinou-dev-error",
+              encodeURIComponent(
+                JSON.stringify({
+                  name: serializedError.name || "Error",
+                  message:
+                    serializedError.message ||
+                    "An error occurred in the Server Components render",
+                  stack: serializedError.stack
+                    ? String(serializedError.stack).slice(0, 4000)
+                    : "",
+                }),
+              ),
+            );
+          } catch (e) {}
+        }
         if (!bridge.headers.has("Cache-Control")) {
           bridge.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
         }
@@ -7038,7 +7074,7 @@ async function handleRequestInner(request, platformContext = {}, cspNonceHolder 
                 : "";
               return {
                 type: "html",
-                html: `<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${isDevelopment ? "Dinou Dev Error" : "Application Error"}</title></head><body style="margin:0;background:#fff1f2;padding:20px;"><div style="font-family:system-ui,-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;padding:32px;max-width:960px;margin:40px auto;background-color:#fff1f2;border:1px solid #fecdd3;border-radius:12px;color:#9f1239;box-shadow:0 10px 25px -5px rgba(0,0,0,0.1);"><div style="display:flex;align-items:center;gap:10px;margin-bottom:12px;"><span style="background:#e11d48;color:white;padding:2px 8px;border-radius:9999px;font-size:12px;font-weight:bold;">${isDevelopment ? "Dinou Dev Error" : "Application Error"}</span><h2 style="margin:0;font-size:1.25rem;font-weight:700;color:#881337;">${errMsg.replace(/</g, "&lt;").replace(/>/g, "&gt;")}</h2></div>${devHelp}${stackHtml}</div></body></html>`,
+                html: `<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${isDevelopment ? "Dinou Dev Error" : "Application Error"}</title></head><body style="margin:0;background:#fff1f2;padding:20px;"><div${isDevelopment ? ' data-dinou-dev-error-screen="true"' : ""} style="font-family:system-ui,-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;padding:32px;max-width:960px;margin:40px auto;background-color:#fff1f2;border:1px solid #fecdd3;border-radius:12px;color:#9f1239;box-shadow:0 10px 25px -5px rgba(0,0,0,0.1);"><div style="display:flex;align-items:center;gap:10px;margin-bottom:12px;"><span style="background:#e11d48;color:white;padding:2px 8px;border-radius:9999px;font-size:12px;font-weight:bold;">${isDevelopment ? "Dinou Dev Error" : "Application Error"}</span><h2 style="margin:0;font-size:1.25rem;font-weight:700;color:#881337;">${errMsg.replace(/</g, "&lt;").replace(/>/g, "&gt;")}</h2></div>${devHelp}${stackHtml}</div></body></html>`,
                 status: 500,
                 headers: new Headers(bridge.headers),
                 cookies: [...bridge.cookies],
@@ -7115,7 +7151,7 @@ async function handleRequestInner(request, platformContext = {}, cspNonceHolder 
                 : "";
               return {
                 type: "html",
-                html: `<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${isDevelopment ? "Dinou Dev Error" : "Application Error"}</title></head><body style="margin:0;background:#fff1f2;padding:20px;"><div style="font-family:system-ui,-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;padding:32px;max-width:960px;margin:40px auto;background-color:#fff1f2;border:1px solid #fecdd3;border-radius:12px;color:#9f1239;box-shadow:0 10px 25px -5px rgba(0,0,0,0.1);"><div style="display:flex;align-items:center;gap:10px;margin-bottom:12px;"><span style="background:#e11d48;color:white;padding:2px 8px;border-radius:9999px;font-size:12px;font-weight:bold;">${isDevelopment ? "Dinou Dev Error" : "Application Error"}</span><h2 style="margin:0;font-size:1.25rem;font-weight:700;color:#881337;">${errMsg.replace(/</g, "&lt;").replace(/>/g, "&gt;")}</h2></div>${devHelp}${stackHtml}</div></body></html>`,
+                html: `<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${isDevelopment ? "Dinou Dev Error" : "Application Error"}</title></head><body style="margin:0;background:#fff1f2;padding:20px;"><div${isDevelopment ? ' data-dinou-dev-error-screen="true"' : ""} style="font-family:system-ui,-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;padding:32px;max-width:960px;margin:40px auto;background-color:#fff1f2;border:1px solid #fecdd3;border-radius:12px;color:#9f1239;box-shadow:0 10px 25px -5px rgba(0,0,0,0.1);"><div style="display:flex;align-items:center;gap:10px;margin-bottom:12px;"><span style="background:#e11d48;color:white;padding:2px 8px;border-radius:9999px;font-size:12px;font-weight:bold;">${isDevelopment ? "Dinou Dev Error" : "Application Error"}</span><h2 style="margin:0;font-size:1.25rem;font-weight:700;color:#881337;">${errMsg.replace(/</g, "&lt;").replace(/>/g, "&gt;")}</h2></div>${devHelp}${stackHtml}</div></body></html>`,
                 status: 500,
                 headers: new Headers(bridge.headers),
                 cookies: [...bridge.cookies],
