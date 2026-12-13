@@ -117,6 +117,35 @@ class EsmHmrEngine {
 
   connectClient(client) {
     this.clients.add(client);
+    if (typeof globalThis !== "undefined" && client.readyState === WebSocket.OPEN) {
+      if (
+        process.env.DINOU_DEV_OVERLAY === "false" ||
+        process.env.DINOU_DEV_OVERLAY === "0"
+      ) {
+        try {
+          client.send(JSON.stringify({ type: "overlay-disabled" }));
+        } catch (e) {}
+        return;
+      }
+      const activeErrors =
+        Array.isArray(globalThis.__DINOU_DEV_BUILD_ERRORS__) &&
+        globalThis.__DINOU_DEV_BUILD_ERRORS__.length > 0
+          ? globalThis.__DINOU_DEV_BUILD_ERRORS__
+          : globalThis.__DINOU_DEV_BUILD_ERROR__
+            ? [globalThis.__DINOU_DEV_BUILD_ERROR__]
+            : null;
+      if (activeErrors) {
+        try {
+          client.send(
+            JSON.stringify({
+              type: "build-error",
+              error: activeErrors[0],
+              errors: activeErrors,
+            }),
+          );
+        } catch (e) {}
+      }
+    }
   }
 
   disconnectClient(client) {

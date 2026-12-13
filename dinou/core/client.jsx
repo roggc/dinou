@@ -1126,6 +1126,31 @@ const getPagePayload = (route, isPrefetch = false, version = 0) => {
         }
         if (res.status >= 500 || res.headers.get("x-dinou-has-error") === "true") {
           erroredPageCacheKeys.add(url);
+          if (
+            process.env.NODE_ENV !== "production" &&
+            typeof window !== "undefined" &&
+            (!isPrefetch || getCurrentRoute() === url)
+          ) {
+            const rawDevErr = res.headers.get("x-dinou-dev-error");
+            if (rawDevErr) {
+              try {
+                const parsedErr = JSON.parse(decodeURIComponent(rawDevErr));
+                const errName = parsedErr?.name || "";
+                const errMsg = String(
+                  parsedErr?.message || "An error occurred in the Server Components render",
+                );
+                const displayMsg =
+                  errName && errName !== "Error" && !errMsg.startsWith(errName)
+                    ? `${errName}: ${errMsg}`
+                    : errMsg;
+                window.__DINOU_DEV_OVERLAY__?.reportRuntime?.(displayMsg, {
+                  kind: "server",
+                  source: "Server Error (caught by error.tsx)",
+                  stack: parsedErr?.stack || "",
+                });
+              } catch (e) {}
+            }
+          }
         }
         applyPageCachePolicy(
           url,
@@ -1343,6 +1368,31 @@ const getLayoutPayload = (layoutKey, searchPart = "", version = 0, isPrefetch = 
           }
           if (res.status >= 500 || res.headers.get("x-dinou-has-error") === "true") {
             erroredLayoutCacheKeys.add(cacheKey);
+            if (
+              process.env.NODE_ENV !== "production" &&
+              typeof window !== "undefined" &&
+              (!isPrefetch || getLayoutKey(window.location.pathname) === layoutKey)
+            ) {
+              const rawDevErr = res.headers.get("x-dinou-dev-error");
+              if (rawDevErr) {
+                try {
+                  const parsedErr = JSON.parse(decodeURIComponent(rawDevErr));
+                  const errName = parsedErr?.name || "";
+                  const errMsg = String(
+                    parsedErr?.message || "An error occurred in the Server Components render",
+                  );
+                  const displayMsg =
+                    errName && errName !== "Error" && !errMsg.startsWith(errName)
+                      ? `${errName}: ${errMsg}`
+                      : errMsg;
+                  window.__DINOU_DEV_OVERLAY__?.reportRuntime?.(displayMsg, {
+                    kind: "server",
+                    source: "Server Error (caught by error.tsx)",
+                    stack: parsedErr?.stack || "",
+                  });
+                } catch (e) {}
+              }
+            }
           }
           applyLayoutCachePolicy(
             cacheKey,
@@ -1632,6 +1682,7 @@ class ErrorBoundary extends Component {
             }}
           >
             <div
+              data-dinou-dev-error-screen={isDev ? "true" : undefined}
               style={{
                 fontFamily: "system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif",
                 padding: "32px",
@@ -1732,6 +1783,9 @@ function Router() {
   // 🧭 NAVIGATE FUNCTION (Core Logic)
   const navigate = (href, options = {}) => {
     initialPageErrorRef.current = null;
+    if (process.env.NODE_ENV !== "production" && typeof window !== "undefined") {
+      window.__DINOU_DEV_OVERLAY__?.clearRuntime?.();
+    }
     if (typeof window !== "undefined" && window.__DINOU_ACTIVE_LAYOUT__) {
       window.__DINOU_ACTIVE_LAYOUT__ = null;
     }
@@ -2186,7 +2240,7 @@ const app = useStrictMode
   ? createElement(StrictMode, null, routerElement)
   : routerElement;
 
-const onRecoverableError = (error) => {
+const onRecoverableError = (error, errorInfo) => {
   if (isStaticExportUnloading()) {
     return;
   }
@@ -2204,6 +2258,14 @@ const onRecoverableError = (error) => {
     return;
   }
 
+  if (process.env.NODE_ENV !== "production" && typeof window !== "undefined") {
+    window.__DINOU_DEV_OVERLAY__?.reportRuntime?.(error, {
+      kind: "recoverable",
+      source: "React Recoverable",
+      componentStack: errorInfo?.componentStack || "",
+    });
+  }
+
   if (typeof reportError === "function") {
     reportError(error);
   } else {
@@ -2211,13 +2273,20 @@ const onRecoverableError = (error) => {
   }
 };
 
-const onUncaughtError = (error) => {
+const onUncaughtError = (error, errorInfo) => {
   if (isStaticExportUnloading()) {
     return;
   }
   if (isNavigationAbortError(error)) {
     return;
   }
+  if (process.env.NODE_ENV !== "production" && typeof window !== "undefined") {
+    window.__DINOU_DEV_OVERLAY__?.reportRuntime?.(error, {
+      kind: "uncaught",
+      source: "Uncaught Render Error",
+      componentStack: errorInfo?.componentStack || "",
+    });
+  }
   if (typeof reportError === "function") {
     reportError(error);
   } else {
@@ -2225,7 +2294,7 @@ const onUncaughtError = (error) => {
   }
 };
 
-const onCaughtError = (error) => {
+const onCaughtError = (error, errorInfo) => {
   if (isStaticExportUnloading()) {
     return;
   }
@@ -2234,6 +2303,13 @@ const onCaughtError = (error) => {
   }
   if (error && error.isDinouNavError) {
     return;
+  }
+  if (process.env.NODE_ENV !== "production" && typeof window !== "undefined") {
+    window.__DINOU_DEV_OVERLAY__?.reportRuntime?.(error, {
+      kind: "caught",
+      source: "Caught by ErrorBoundary",
+      componentStack: errorInfo?.componentStack || "",
+    });
   }
   console.error(error);
 };

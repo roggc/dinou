@@ -171,6 +171,7 @@ async function getErrorJSX(reqPath, query, error, isDevelopment = false, options
     jsx = React.createElement(
       "div",
       {
+        "data-dinou-dev-error-screen": isDev ? "true" : undefined,
         style: {
           fontFamily: "system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif",
           padding: "32px",

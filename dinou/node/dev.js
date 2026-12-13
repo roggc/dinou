@@ -59,6 +59,12 @@ import {
   parseHttpByteRange,
   resolveConfinedStaticFile,
 } from "../core/static-assets.js";
+import {
+  formatDevBuildErrors,
+  dedupeDevBuildErrors,
+  getDevBuildErrorLocationKey,
+  renderStartupBuildErrorHtml,
+} from "../core/format-dev-build-error.js";
 import parseExports from "../core/parse-exports.js";
 import { useClientRegex, useServerRegex } from "../constants.js";
 import {
@@ -177,6 +183,9 @@ if (process.env.DINOU_STANDALONE_SERVER !== "true") {
       fs.rmSync(path.join(devDir, stale), { force: true });
     } catch (e) {}
   }
+  try {
+    fs.rmSync(path.join(devDir, "chunks"), { recursive: true, force: true });
+  } catch (e) {}
 }
 
 // Locate Dinou core directory
@@ -1306,6 +1315,41 @@ function getCachedFileTransform(filePath, type, transformFn) {
   }
 }
 
+function toEsbuildPluginError(err, filePath, sourceCode) {
+  const rawMsg = err?.message ? String(err.message) : String(err);
+  const cleanText = rawMsg.replace(/\s*\(\d+:\d+\)\s*$/, "").trim() || rawMsg;
+  const line = Number(err?.loc?.line) || 0;
+  const col = typeof err?.loc?.column === "number" ? err.loc.column : 0;
+  if (line > 0) {
+    const lines =
+      typeof sourceCode === "string"
+        ? sourceCode.replace(/\r\n/g, "\n").split("\n")
+        : [];
+    return {
+      errors: [
+        {
+          text: cleanText,
+          location: {
+            file: filePath,
+            line,
+            column: col,
+            length: 1,
+            lineText: lines[line - 1] ?? "",
+          },
+        },
+      ],
+    };
+  }
+  return {
+    errors: [
+      {
+        text: rawMsg,
+        location: { file: filePath, line: 1, column: 0, length: 1, lineText: "" },
+      },
+    ],
+  };
+}
+
 // Plugins
 const clientReferencesPlugin = {
   name: "dinou-client-references",
@@ -1326,30 +1370,36 @@ const clientReferencesPlugin = {
       const normalizedPath = args.path.replace(/\\/g, "/");
       if (normalizedPath.includes("dinou/core/navigation")) return null;
 
-      return getCachedFileTransform(args.path, "client-proxy", () => {
-        let code;
-        try { code = fs.readFileSync(args.path, "utf8"); } catch (e) { return null; }
-        if (!isSupportedClientModule(args.path, code)) return null;
-        if (!useClientRegex.test(code.trim())) return null;
+      let loadedCode = "";
+      try {
+        return getCachedFileTransform(args.path, "client-proxy", () => {
+          let code;
+          try { code = fs.readFileSync(args.path, "utf8"); } catch (e) { return null; }
+          loadedCode = code;
+          if (!isSupportedClientModule(args.path, code)) return null;
+          if (!useClientRegex.test(code.trim())) return null;
 
-        const exports = getCachedExports(args.path, code);
-        const absPath = path.resolve(args.path);
-        const fileUrl = pathToFileURL(absPath).href;
+          const exports = getCachedExports(args.path, code);
+          const absPath = path.resolve(args.path);
+          const fileUrl = pathToFileURL(absPath).href;
 
-        let proxyCode = `import { createClientModuleProxy } from "react-server-dom-webpack/server.edge";\n`;
-        proxyCode += `const proxy = createClientModuleProxy(${JSON.stringify(fileUrl)});\n`;
-        for (const name of exports) {
-          if (name === "default") {
-            proxyCode += `export default proxy.default;\n`;
-          } else {
-            proxyCode += `export const ${name} = proxy[${JSON.stringify(name)}];\n`;
+          let proxyCode = `import { createClientModuleProxy } from "react-server-dom-webpack/server.edge";\n`;
+          proxyCode += `const proxy = createClientModuleProxy(${JSON.stringify(fileUrl)});\n`;
+          for (const name of exports) {
+            if (name === "default") {
+              proxyCode += `export default proxy.default;\n`;
+            } else {
+              proxyCode += `export const ${name} = proxy[${JSON.stringify(name)}];\n`;
+            }
           }
-        }
-        if (!exports.includes("default")) {
-          proxyCode += `export default proxy.default;\n`;
-        }
-        return { contents: proxyCode, loader: "js" };
-      });
+          if (!exports.includes("default")) {
+            proxyCode += `export default proxy.default;\n`;
+          }
+          return { contents: proxyCode, loader: "js" };
+        });
+      } catch (err) {
+        return toEsbuildPluginError(err, args.path, loadedCode);
+      }
     });
   },
 };
@@ -1360,31 +1410,37 @@ const serverReferencesPlugin = {
     build.onLoad({ filter: /\.[jt]sx?$/ }, async (args) => {
       if (args.path.includes("node_modules")) return null;
 
-      return getCachedFileTransform(args.path, "server-ref-rsc", () => {
-        let code;
-        try { code = fs.readFileSync(args.path, "utf8"); } catch (e) { return null; }
-        if (!hasServerFunctions(code)) return null;
+      let loadedCode = "";
+      try {
+        return getCachedFileTransform(args.path, "server-ref-rsc", () => {
+          let code;
+          try { code = fs.readFileSync(args.path, "utf8"); } catch (e) { return null; }
+          loadedCode = code;
+          if (!hasServerFunctions(code)) return null;
 
-        const sfResult = transformServerFunctions(code, args.path);
-        if (!sfResult.actions || sfResult.actions.length === 0) return null;
+          const sfResult = transformServerFunctions(code, args.path);
+          if (!sfResult.actions || sfResult.actions.length === 0) return null;
 
-        const transformedCode = sfResult.code;
-        const exports = sfResult.actions;
-        const absPath = path.resolve(args.path);
-        const relPath = path.relative(projectRoot, absPath).replace(/\\/g, "/");
-        const relativeFileUrl = "file:///" + relPath;
+          const transformedCode = sfResult.code;
+          const exports = sfResult.actions;
+          const absPath = path.resolve(args.path);
+          const relPath = path.relative(projectRoot, absPath).replace(/\\/g, "/");
+          const relativeFileUrl = "file:///" + relPath;
 
-        let transformed = transformedCode + "\n\n";
-        transformed += `import { registerServerReference } from "react-server-dom-webpack/server.edge";\n`;
-        for (const name of exports) {
-          const localIdent = name === "default" ? sfResult.defaultExportIdentifier : name;
-          if (localIdent) {
-            transformed += `registerServerReference(${localIdent}, ${JSON.stringify(relativeFileUrl)}, ${JSON.stringify(name)});\n`;
+          let transformed = transformedCode + "\n\n";
+          transformed += `import { registerServerReference } from "react-server-dom-webpack/server.edge";\n`;
+          for (const name of exports) {
+            const localIdent = name === "default" ? sfResult.defaultExportIdentifier : name;
+            if (localIdent) {
+              transformed += `registerServerReference(${localIdent}, ${JSON.stringify(relativeFileUrl)}, ${JSON.stringify(name)});\n`;
+            }
           }
-        }
-        const ext = path.extname(args.path);
-        return { contents: transformed, loader: ext === ".ts" ? "ts" : ext === ".tsx" ? "tsx" : ext === ".jsx" ? "jsx" : "js" };
-      });
+          const ext = path.extname(args.path);
+          return { contents: transformed, loader: ext === ".ts" ? "ts" : ext === ".tsx" ? "tsx" : ext === ".jsx" ? "jsx" : "js" };
+        });
+      } catch (err) {
+        return toEsbuildPluginError(err, args.path, loadedCode);
+      }
     });
   },
 };
@@ -1395,19 +1451,25 @@ const serverReferencesPluginSsr = {
     build.onLoad({ filter: /\.[jt]sx?$/ }, async (args) => {
       if (args.path.includes("node_modules")) return null;
 
-      return getCachedFileTransform(args.path, "server-ref-ssr", () => {
-        let code;
-        try { code = fs.readFileSync(args.path, "utf8"); } catch (e) { return null; }
-        if (!hasServerFunctions(code)) return null;
+      let loadedCode = "";
+      try {
+        return getCachedFileTransform(args.path, "server-ref-ssr", () => {
+          let code;
+          try { code = fs.readFileSync(args.path, "utf8"); } catch (e) { return null; }
+          loadedCode = code;
+          if (!hasServerFunctions(code)) return null;
 
-        const absPath = path.resolve(args.path);
-        const relPath = path.relative(projectRoot, absPath).replace(/\\/g, "/");
-        const relativeFileUrl = "file:///" + relPath;
-        const stubModule = buildSsrServerReferenceModule(code, args.path, relativeFileUrl);
-        if (!stubModule) return null;
+          const absPath = path.resolve(args.path);
+          const relPath = path.relative(projectRoot, absPath).replace(/\\/g, "/");
+          const relativeFileUrl = "file:///" + relPath;
+          const stubModule = buildSsrServerReferenceModule(code, args.path, relativeFileUrl);
+          if (!stubModule) return null;
 
-        return { contents: stubModule, loader: "js" };
-      });
+          return { contents: stubModule, loader: "js" };
+        });
+      } catch (err) {
+        return toEsbuildPluginError(err, args.path, loadedCode);
+      }
     });
   },
 };
@@ -1699,6 +1761,7 @@ async function createRscContext() {
   return esbuild.context({
     entryPoints: { "rsc-engine": path.join(devDir, "rsc-entry.mjs") },
     outdir: devDir,
+    write: false,
     splitting: true,
     outExtension: { ".js": ".mjs" },
     chunkNames: "chunks/rsc/[name]-[hash]",
@@ -1740,6 +1803,9 @@ async function createSsrContext() {
   return esbuild.context({
     entryPoints: { "ssr-engine": path.join(devDir, "ssr-entry.mjs") },
     outdir: devDir,
+    absWorkingDir: projectRoot,
+    write: false,
+    metafile: true,
     splitting: true,
     outExtension: { ".js": ".mjs" },
     chunkNames: "chunks/ssr/[name]-[hash]",
@@ -1790,6 +1856,231 @@ let activeRebuildPromise = null;
 let activeSsrSyncPromise = null;
 let initialEngineBuildPromise = null;
 let ssrSyncTimeout = null;
+let rscNeedsRecovery = false;
+let ssrNeedsRecovery = false;
+let ssrInputFiles = new Set();
+
+const isWinPlatform = process.platform === "win32";
+function normalizeSsrInputKey(filePath) {
+  const resolved = path.resolve(filePath);
+  return isWinPlatform ? resolved.toLowerCase() : resolved;
+}
+
+function updateSsrInputFiles(metafile) {
+  const nextSet = new Set();
+  if (!metafile || !metafile.inputs) {
+    ssrInputFiles = nextSet;
+    return;
+  }
+  for (const rawKey of Object.keys(metafile.inputs)) {
+    if (!rawKey || typeof rawKey !== "string") continue;
+    // Strip plugin namespaces (e.g. "ns:path") while preserving Windows drive letters ("C:/...")
+    const colonIdx = rawKey.indexOf(":");
+    const cleanKey = colonIdx > 1 ? rawKey.slice(colonIdx + 1) : rawKey;
+    const noQuery = cleanKey.split("?")[0].split("#")[0];
+    if (!noQuery) continue;
+    const absPath = path.resolve(projectRoot, noQuery);
+    if (/(?:^|[\\/])node_modules(?:[\\/]|$)/.test(absPath)) continue;
+    nextSet.add(normalizeSsrInputKey(absPath));
+  }
+  ssrInputFiles = nextSet;
+}
+
+function isSsrTrackedFile(absFilePath) {
+  if (!absFilePath) return false;
+  return ssrInputFiles.has(normalizeSsrInputKey(absFilePath));
+}
+
+const devChunksDirPrefix = path.join(devDir, "chunks") + path.sep;
+
+function writeEsbuildOutputs(result) {
+  if (!result || !Array.isArray(result.outputFiles)) return;
+  const createdDirs = new Set();
+  for (const outFile of result.outputFiles) {
+    const outPath = outFile.path;
+    const isHashedChunk = outPath.startsWith(devChunksDirPrefix);
+    if (isHashedChunk) {
+      try {
+        const st = fs.statSync(outPath);
+        if (st.size === outFile.contents.byteLength) {
+          continue;
+        }
+      } catch (e) {}
+    }
+    const dir = path.dirname(outPath);
+    if (!createdDirs.has(dir)) {
+      fs.mkdirSync(dir, { recursive: true });
+      createdDirs.add(dir);
+    }
+    fs.writeFileSync(outPath, outFile.contents);
+  }
+}
+
+// Client bundler handle & dev build error overlay state (declared before initial builds to avoid TDZ)
+let clientBundlerHandle = null;
+let clientBundlerPromise = null;
+const devBuildErrors = new Map();
+globalThis.__DINOU_DEV_BUILD_ERROR__ = null;
+globalThis.__DINOU_DEV_BUILD_ERRORS__ = [];
+
+function getActiveDevBuildErrors() {
+  const flattened = [];
+  const entries = Array.from(devBuildErrors.values());
+  for (let i = entries.length - 1; i >= 0; i--) {
+    const list = entries[i];
+    if (Array.isArray(list)) {
+      flattened.push(...list);
+    }
+  }
+  return dedupeDevBuildErrors(flattened);
+}
+
+function getErrorListLocationSignature(errors) {
+  if (!Array.isArray(errors) || errors.length === 0) return "";
+  return errors.map((e) => getDevBuildErrorLocationKey(e)).join("|");
+}
+
+function isDevOverlayDisabled() {
+  const val = process.env.DINOU_DEV_OVERLAY;
+  return val === "false" || val === "0";
+}
+
+function reportDevBuildError(source, err) {
+  if (isDevOverlayDisabled()) {
+    devBuildErrors.clear();
+    globalThis.__DINOU_DEV_BUILD_ERRORS__ = [];
+    globalThis.__DINOU_DEV_BUILD_ERROR__ = null;
+    return [];
+  }
+  const formattedList = formatDevBuildErrors(err, { source, projectRoot });
+  const prevSig = getErrorListLocationSignature(globalThis.__DINOU_DEV_BUILD_ERRORS__);
+
+  const otherLocations = new Set();
+  for (const [k, list] of devBuildErrors.entries()) {
+    if (k === source || !Array.isArray(list)) continue;
+    for (const item of list) {
+      const key = getDevBuildErrorLocationKey(item);
+      if (key) otherLocations.add(key);
+    }
+  }
+
+  const allAlreadyCoveredByOtherSources =
+    otherLocations.size > 0 &&
+    formattedList.length > 0 &&
+    formattedList.every((e) => {
+      const key = getDevBuildErrorLocationKey(e);
+      return Boolean(key && otherLocations.has(key));
+    });
+
+  if (allAlreadyCoveredByOtherSources) {
+    // Another compiler pass (e.g. SSR right after Client) hit the exact same location(s).
+    // Keep this source behind the existing sources so the active slide stays stable,
+    // while still tracking it until every pass compiles cleanly.
+    const nextMap = new Map();
+    nextMap.set(source, formattedList);
+    for (const [k, v] of devBuildErrors.entries()) {
+      if (k !== source) nextMap.set(k, v);
+    }
+    devBuildErrors.clear();
+    for (const [k, v] of nextMap.entries()) {
+      devBuildErrors.set(k, v);
+    }
+    const activeErrors = getActiveDevBuildErrors();
+    globalThis.__DINOU_DEV_BUILD_ERRORS__ = activeErrors;
+    globalThis.__DINOU_DEV_BUILD_ERROR__ = activeErrors[0] || null;
+    if (
+      activeErrors.length > 0 &&
+      getErrorListLocationSignature(activeErrors) !== prevSig
+    ) {
+      try {
+        clientBundlerHandle?.broadcast?.({
+          type: "build-error",
+          error: activeErrors[0],
+          errors: activeErrors,
+        });
+      } catch (e) {}
+    }
+    return formattedList;
+  }
+
+  devBuildErrors.delete(source);
+  devBuildErrors.set(source, formattedList);
+  const activeErrors = getActiveDevBuildErrors();
+  globalThis.__DINOU_DEV_BUILD_ERRORS__ = activeErrors;
+  globalThis.__DINOU_DEV_BUILD_ERROR__ = activeErrors[0] || null;
+  try {
+    if (activeErrors.length > 0) {
+      clientBundlerHandle?.broadcast?.({
+        type: "build-error",
+        error: activeErrors[0],
+        errors: activeErrors,
+      });
+    }
+  } catch (e) {}
+  return formattedList;
+}
+
+function clearDevBuildError(source) {
+  if (isDevOverlayDisabled()) {
+    devBuildErrors.clear();
+    globalThis.__DINOU_DEV_BUILD_ERRORS__ = [];
+    globalThis.__DINOU_DEV_BUILD_ERROR__ = null;
+    return;
+  }
+  if (!devBuildErrors.delete(source)) return;
+  const prevSig = getErrorListLocationSignature(globalThis.__DINOU_DEV_BUILD_ERRORS__);
+  const remaining = getActiveDevBuildErrors();
+  globalThis.__DINOU_DEV_BUILD_ERRORS__ = remaining;
+  globalThis.__DINOU_DEV_BUILD_ERROR__ = remaining[0] || null;
+  try {
+    if (remaining.length > 0) {
+      if (getErrorListLocationSignature(remaining) !== prevSig) {
+        clientBundlerHandle?.broadcast?.({
+          type: "build-error",
+          error: remaining[0],
+          errors: remaining,
+        });
+      }
+    } else {
+      clientBundlerHandle?.broadcast?.({ type: "build-ok" });
+    }
+  } catch (e) {}
+}
+
+async function rebuildRscEngine() {
+  try {
+    const result = await ctxA.rebuild();
+    writeEsbuildOutputs(result);
+    rscNeedsRecovery = false;
+    clearDevBuildError("rsc");
+    return result;
+  } catch (err) {
+    rscNeedsRecovery = true;
+    if (err && typeof err === "object") {
+      err.__dinouBuildErrorReported = true;
+    }
+    reportDevBuildError("rsc", err);
+    throw err;
+  }
+}
+
+async function rebuildSsrEngine() {
+  try {
+    const result = await ctxB.rebuild();
+    writeEsbuildOutputs(result);
+    updateSsrInputFiles(result?.metafile);
+    ssrNeedsRecovery = false;
+    clearDevBuildError("ssr");
+    return result;
+  } catch (err) {
+    ssrNeedsRecovery = true;
+    if (err && typeof err === "object") {
+      err.__dinouBuildErrorReported = true;
+    }
+    reportDevBuildError("ssr", err);
+    throw err;
+  }
+}
 
 function syncSsrEngine() {
   if (ssrSyncTimeout) {
@@ -1801,13 +2092,14 @@ function syncSsrEngine() {
   promise = (async () => {
     try {
       const tB = Date.now();
-      await ctxB.rebuild();
+      await rebuildSsrEngine();
       logTimeline(`ctxB (SSR Engine) rebuilt in ${Date.now() - tB}ms`);
       const mod = await dynamicImportWithRetry(pathToFileURL(ssrOutfile).href + v);
       ssrModule = mod;
       logTimeline(`SSR module imported into V8 runtime`);
       return mod;
     } catch (err) {
+      ssrNeedsRecovery = true;
       console.error("❌ [SSR Engine Rebuild Error]:", err);
       throw err;
     }
@@ -1852,7 +2144,7 @@ async function getSsrModule() {
 
 async function doInitialBuild() {
   const tBuild0 = Date.now();
-  await Promise.all([ctxA.rebuild(), ctxB.rebuild()]);
+  await Promise.all([rebuildRscEngine(), rebuildSsrEngine()]);
   devTimings.engineBuild = Date.now() - tBuild0;
   await yieldToEventLoop();
 
@@ -1870,7 +2162,7 @@ async function doInitialBuild() {
 }
 
 if (process.env.DINOU_BUILD_DEV_ONLY === "true") {
-  await Promise.all([ctxA.rebuild(), ctxB.rebuild()]);
+  await Promise.all([rebuildRscEngine(), rebuildSsrEngine()]);
   await ctxA.dispose();
   await ctxB.dispose();
   stopSpinner();
@@ -1902,10 +2194,7 @@ const logTimeline = (msg) => {
   }
 };
 
-// Client bundler handle & broadcast helper
-let clientBundlerHandle = null;
-let clientBundlerPromise = null;
-
+// Client build timing & broadcast helper
 let activeClientBuildPromise = null;
 let activeClientBuildResolve = null;
 let clientBuildStartTime = 0;
@@ -1988,9 +2277,19 @@ const queuedChanges = new Map();
 let pendingBroadcastReload = false;
 let pendingBroadcastStyleUpdate = false;
 const pendingBroadcastRscPaths = new Set();
+const deferredRscUpdatePaths = new Set();
 
 async function flushPendingBroadcasts() {
   if (queuedChanges.size > 0 || pendingSrcChanges.size > 0) {
+    return;
+  }
+  if (devBuildErrors.size > 0) {
+    for (const p of pendingBroadcastRscPaths) {
+      deferredRscUpdatePaths.add(p);
+    }
+    pendingBroadcastReload = false;
+    pendingBroadcastStyleUpdate = false;
+    pendingBroadcastRscPaths.clear();
     return;
   }
   const shouldReload = pendingBroadcastReload;
@@ -2001,8 +2300,17 @@ async function flushPendingBroadcasts() {
   pendingBroadcastRscPaths.clear();
 
   if (shouldReload) {
+    deferredRscUpdatePaths.clear();
     await broadcastToClients({ type: "reload" });
     return;
+  }
+  if (deferredRscUpdatePaths.size > 0) {
+    for (const p of deferredRscUpdatePaths) {
+      if (!rscPaths.includes(p)) {
+        rscPaths.push(p);
+      }
+    }
+    deferredRscUpdatePaths.clear();
   }
   if (shouldStyleUpdate) {
     await broadcastToClients({ type: "style-update", url: "/styles.css" });
@@ -2014,6 +2322,7 @@ async function flushPendingBroadcasts() {
 
 async function doRebuildBatch(changesMap) {
   const t0 = Date.now();
+  const batchServerRscPaths = [];
   try {
     const fileCount = changesMap.size;
     const firstPath = changesMap.keys().next().value || "";
@@ -2204,11 +2513,31 @@ async function doRebuildBatch(changesMap) {
         needsStyleRefresh = true;
       }
 
-      if (isClientFile || cssModuleClassesChanged || isAssetFile) {
+      const isSsrSharedDep =
+        !isServerFile &&
+        !isCssFile &&
+        !isAssetFile &&
+        isSsrTrackedFile(absFilePath);
+
+      if (isClientFile || isSsrSharedDep || cssModuleClassesChanged || isAssetFile) {
         hasClientChanges = true;
       }
       if (isServerFile || cssModuleClassesChanged || isAssetFile || (!isClientFile && !isCssFile)) {
         hasServerChanges = true;
+      }
+    }
+
+    if (hasServerChanges) {
+      for (const [absFilePath] of changesMap) {
+        const lowerPath = absFilePath.toLowerCase();
+        const isPureNonModuleCss =
+          (lowerPath.endsWith(".css") ||
+            lowerPath.endsWith(".scss") ||
+            lowerPath.endsWith(".less")) &&
+          !lowerPath.endsWith(".module.css");
+        if (!isPureNonModuleCss) {
+          batchServerRscPaths.push(absFilePath);
+        }
       }
     }
 
@@ -2249,6 +2578,16 @@ async function doRebuildBatch(changesMap) {
       await clientBundlerHandle.restart();
       pendingBroadcastReload = true;
       if (!needsStructureRebuild) {
+        if (rscNeedsRecovery || !fs.existsSync(rscOutfile)) {
+          await rebuildRscEngine();
+          engineVersion = Date.now();
+          rscModule = await dynamicImportWithRetry(
+            pathToFileURL(rscOutfile).href + "?v=" + engineVersion
+          );
+        }
+        if (ssrNeedsRecovery || !fs.existsSync(ssrOutfile)) {
+          await syncSsrEngine();
+        }
         await flushPendingBroadcasts();
         logSuccess(`Recreated bundle for ${baseName} in ${Date.now() - t0}ms`);
         return;
@@ -2264,7 +2603,7 @@ async function doRebuildBatch(changesMap) {
       }
       await updateManifestsState({ forceRescan: true });
       generateEntryFiles();
-      await Promise.all([ctxA.rebuild(), ctxB.rebuild()]);
+      await Promise.all([rebuildRscEngine(), rebuildSsrEngine()]);
       engineVersion = Date.now();
       const v = "?v=" + engineVersion;
       rscModule = await dynamicImportWithRetry(pathToFileURL(rscOutfile).href + v);
@@ -2289,17 +2628,22 @@ async function doRebuildBatch(changesMap) {
         await activeClientBuildPromise;
       }
 
+      const shouldRebuildRsc =
+        hasServerChanges || rscNeedsRecovery || !fs.existsSync(rscOutfile);
+      const shouldRebuildSsr =
+        hasClientChanges || ssrNeedsRecovery || !fs.existsSync(ssrOutfile);
+
       const rebuildTasks = [];
-      if (hasServerChanges) {
+      if (shouldRebuildRsc) {
         rebuildTasks.push((async () => {
-          await ctxA.rebuild();
+          await rebuildRscEngine();
           engineVersion = Date.now();
           const v = "?v=" + engineVersion;
           rscModule = await dynamicImportWithRetry(pathToFileURL(rscOutfile).href + v);
           logTimeline(`RSC engine rebuilt`);
         })());
       }
-      if (hasClientChanges) {
+      if (shouldRebuildSsr) {
         rebuildTasks.push(syncSsrEngine());
       }
 
@@ -2338,8 +2682,17 @@ async function doRebuildBatch(changesMap) {
       await flushPendingBroadcasts();
     }
   } catch (err) {
+    for (const p of batchServerRscPaths) {
+      deferredRscUpdatePaths.add(p);
+    }
+    pendingBroadcastReload = false;
+    pendingBroadcastStyleUpdate = false;
+    pendingBroadcastRscPaths.clear();
     stopSpinner();
     console.error("❌ [Dinou Dev] Rebuild error:", err);
+    if (!err?.__dinouBuildErrorReported) {
+      reportDevBuildError("rsc", err);
+    }
     showIdleStatus();
   }
 }
@@ -2595,7 +2948,7 @@ async function triggerTsconfigReload(fullPath) {
 
       await ctxA.dispose();
       ctxA = await createRscContext();
-      await ctxA.rebuild();
+      await rebuildRscEngine();
       engineVersion++;
       rscModule = await dynamicImportWithRetry(
         pathToFileURL(rscOutfile).href + "?v=" + engineVersion
@@ -2605,10 +2958,12 @@ async function triggerTsconfigReload(fullPath) {
       ctxB = await createSsrContext();
       await syncSsrEngine();
 
+      clearDevBuildError("tsconfig");
       logSuccess(`Reloaded path aliases from ${cfgName}`);
       clientBundlerHandle?.broadcast?.({ type: "reload" });
     } catch (err) {
       console.error("❌ [Dinou Dev] Failed to hot-reload path aliases:", err);
+      reportDevBuildError("tsconfig", err);
     }
   })().finally(() => {
     if (activeTsconfigReloadPromise === runPromise) {
@@ -2710,7 +3065,7 @@ async function triggerDinouConfigReload(fullPath) {
 
       await ctxA.dispose();
       ctxA = await createRscContext();
-      await ctxA.rebuild();
+      await rebuildRscEngine();
       engineVersion++;
       rscModule = await dynamicImportWithRetry(
         pathToFileURL(rscOutfile).href + "?v=" + engineVersion
@@ -2720,10 +3075,12 @@ async function triggerDinouConfigReload(fullPath) {
       ctxB = await createSsrContext();
       await syncSsrEngine();
 
+      clearDevBuildError("config");
       logSuccess(`Reloaded configuration from ${cfgName}`);
       clientBundlerHandle?.broadcast?.({ type: "reload" });
     } catch (err) {
       console.error("❌ [Dinou Dev] Failed to hot-reload dinou.config:", err);
+      reportDevBuildError("config", err);
     }
   })().finally(() => {
     if (activeConfigReloadPromise === runPromise) {
@@ -2823,7 +3180,7 @@ async function onManifestUpdated() {
         await yieldToEventLoop();
 
         const tEngine0 = Date.now();
-        await Promise.all([ctxA.rebuild(), ctxB.rebuild()]);
+        await Promise.all([rebuildRscEngine(), rebuildSsrEngine()]);
         if (devTimings.engineBuild == null) {
           devTimings.engineBuild = Date.now() - tEngine0;
         }
@@ -2886,6 +3243,17 @@ async function startClientBundler(tool) {
       onRebuilt: () => onManifestUpdated(),
       onBuildStart: notifyClientBuildStart,
       onBuildEnd: notifyClientBuildEnd,
+      onBuildError: (err, stage) => {
+        reportDevBuildError(stage === "css" ? "css" : "client", err);
+      },
+      onBuildSuccess: (stage) => {
+        if (stage === "css") {
+          clearDevBuildError("css");
+        } else {
+          clearDevBuildError("client");
+          clearDevBuildError("css");
+        }
+      },
     });
   }
 
@@ -2963,6 +3331,7 @@ async function startClientBundler(tool) {
               rollupBuildSafetyTimeout = null;
             }
             logSuccess(`Client bundle completed in ${event.duration}ms`);
+            clearDevBuildError("client");
             if (event.result?.getTimings) {
               const rawTimings = event.result.getTimings();
               const pluginTimes = [];
@@ -2992,6 +3361,7 @@ async function startClientBundler(tool) {
               rollupBuildSafetyTimeout = null;
             }
             console.error("❌ [Rollup Dev Error]:", event.error);
+            reportDevBuildError("client", event.error);
             notifyClientBuildEnd();
             if (nextRollupBuildResolve) {
               const r = nextRollupBuildResolve;
@@ -3150,6 +3520,16 @@ async function startClientBundler(tool) {
           return;
         }
         globalThis.__DINOU_WEBPACK_MODIFIED_FILES__?.clear();
+        if (stats?.hasErrors?.()) {
+          const statsJson = stats.toJson({ all: false, errors: true });
+          const wpErrors =
+            Array.isArray(statsJson?.errors) && statsJson.errors.length > 0
+              ? statsJson.errors
+              : [new Error("Webpack compilation failed")];
+          reportDevBuildError("client", wpErrors);
+        } else {
+          clearDevBuildError("client");
+        }
         try {
           await onManifestUpdated();
         } finally {
@@ -3281,13 +3661,48 @@ async function startClientBundler(tool) {
       });
 
       devServer = new WebpackDevServer(webpackConfig.devServer, compiler);
-      devServer.start().catch((err) => {
-        console.error("❌ [Webpack Dev Server Error]:", err);
-        if (!initialResolved) {
-          initialResolved = true;
-          reject(err);
-        }
-      });
+      devServer
+        .start()
+        .then(() => {
+          try {
+            const wsImpl = devServer?.webSocketServer?.implementation;
+            if (wsImpl && typeof wsImpl.on === "function") {
+              wsImpl.on("connection", (wsClient) => {
+                if (isDevOverlayDisabled()) {
+                  try {
+                    devServer.sendMessage([wsClient], "dinou-hmr", {
+                      type: "overlay-disabled",
+                    });
+                  } catch (e) {}
+                  return;
+                }
+                const activeErrors =
+                  Array.isArray(globalThis.__DINOU_DEV_BUILD_ERRORS__) &&
+                  globalThis.__DINOU_DEV_BUILD_ERRORS__.length > 0
+                    ? globalThis.__DINOU_DEV_BUILD_ERRORS__
+                    : globalThis.__DINOU_DEV_BUILD_ERROR__
+                      ? [globalThis.__DINOU_DEV_BUILD_ERROR__]
+                      : null;
+                if (activeErrors) {
+                  try {
+                    devServer.sendMessage([wsClient], "dinou-hmr", {
+                      type: "build-error",
+                      error: activeErrors[0],
+                      errors: activeErrors,
+                    });
+                  } catch (e) {}
+                }
+              });
+            }
+          } catch (e) {}
+        })
+        .catch((err) => {
+          console.error("❌ [Webpack Dev Server Error]:", err);
+          if (!initialResolved) {
+            initialResolved = true;
+            reject(err);
+          }
+        });
     });
   }
 
@@ -3640,6 +4055,29 @@ const server = http.createServer(async (req, res) => {
       try {
         await clientBundlerHandle.ensureActiveRoute(routePath);
       } catch (e) {}
+    }
+
+    if (
+      (!rscModule || !fs.existsSync(rscOutfile) || (!ssrModule && !fs.existsSync(ssrOutfile))) &&
+      globalThis.__DINOU_DEV_BUILD_ERROR__ &&
+      !pathname.startsWith("/____rsc_")
+    ) {
+      const hmrPort = process.env.HMR_PORT || Number(PORT) + 1;
+      res.statusCode = 500;
+      res.setHeader("content-type", "text/html; charset=utf-8");
+      res.setHeader("cache-control", "no-store, no-cache, must-revalidate");
+      res.end(
+        renderStartupBuildErrorHtml(
+          globalThis.__DINOU_DEV_BUILD_ERRORS__?.length > 0
+            ? globalThis.__DINOU_DEV_BUILD_ERRORS__
+            : globalThis.__DINOU_DEV_BUILD_ERROR__,
+          {
+            hmrPort,
+            isWebpack: isWebpackBuild,
+          },
+        ),
+      );
+      return;
     }
 
     const webReq = nodeToWebRequest(req, res);

@@ -65,7 +65,7 @@ export function getOriginalPath(mirrorPath, projectRoot = process.cwd()) {
   return base + ".tsx";
 }
 
-export async function transformToDisk(srcPath, projectRoot = process.cwd()) {
+export async function transformToDisk(srcPath, projectRoot = process.cwd(), options = {}) {
   const normSrc = path.resolve(srcPath);
   if (!fsSync.existsSync(normSrc)) return null;
 
@@ -104,6 +104,11 @@ export async function transformToDisk(srcPath, projectRoot = process.cwd()) {
     });
     compiledCode = code;
   } catch (err) {
+    if (typeof options?.onTransformError === "function") {
+      try {
+        options.onTransformError(err, normSrc, targetPath);
+      } catch (e) {}
+    }
     compiledCode = raw;
   }
 
@@ -121,7 +126,7 @@ export async function transformToDisk(srcPath, projectRoot = process.cwd()) {
   return targetPath;
 }
 
-export async function syncAllSwcFiles(srcDir = path.resolve("src"), projectRoot = process.cwd()) {
+export async function syncAllSwcFiles(srcDir = path.resolve("src"), projectRoot = process.cwd(), options = {}) {
   const files = await glob(["**/*.{js,jsx,ts,tsx}"], { cwd: srcDir, absolute: true, ignore: ["_*/**", "**/_*/**"] });
   const tasks = [];
 
@@ -153,7 +158,7 @@ export async function syncAllSwcFiles(srcDir = path.resolve("src"), projectRoot 
     } catch (e) {}
 
     if (needCompile) {
-      tasks.push(transformToDisk(f, projectRoot));
+      tasks.push(transformToDisk(f, projectRoot, options));
     }
   }
 
