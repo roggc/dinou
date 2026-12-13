@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [10.1.3] - 2026-12-13
+
+### Fixed
+
+- **Prevented missing RSC/SSR chunks (`ERR_MODULE_NOT_FOUND`) after transient syntax errors in `dinou dev` (`dinou/node/dev.js`)**:
+  - Previously, `createRscContext()` (`ctxA`) and `createSsrContext()` (`ctxB`) used `esbuild.context()` with default `write: true`, causing esbuild to delete all previously emitted `.dinou/node-dev/rsc-engine.mjs`, `ssr-engine.mjs`, and `chunks/{rsc,ssr}/*.mjs` files whenever an incremental `rebuild()` failed on a transient syntax error. If the subsequent fix only touched a `"use client"` file (`hasServerChanges === false`), `ctxA` was never rebuilt and Server Function / dynamic RSC chunk imports failed permanently with `ERR_MODULE_NOT_FOUND` until restarting `dinou dev`.
+  - Switched both `ctxA` and `ctxB` to `write: false` with non-destructive `writeEsbuildOutputs()` (skipping unchanged content-addressed chunks under `.dinou/node-dev/chunks/`), pruned stale `.dinou/node-dev/chunks` once on startup, and routed every `ctxA.rebuild()` / `ctxB.rebuild()` call site through `rebuildRscEngine()` / `rebuildSsrEngine()` with `rscNeedsRecovery` / `ssrNeedsRecovery` flags plus `!fs.existsSync(rscOutfile | ssrOutfile)` self-healing checks across incremental and bundler-restart paths.
+- **Eliminated dev SSR hydration mismatches when editing shared non-`"use client"` modules imported by Client Components (`dinou/node/dev.js`)**:
+  - Enabled `metafile: true` and `absWorkingDir: projectRoot` on `createSsrContext()` (`ctxB`), tracking the exact set of project files bundled into `ssr-engine.mjs` (`ssrInputFiles` via `updateSsrInputFiles()` / `isSsrTrackedFile()`).
+  - Editing any direct or transitive shared helper/constant/component without `"use client"` that is imported by a Client Component now triggers `ctxB` (`syncSsrEngine()`) alongside the browser bundle so `F5` SSR HTML stays in sync with zero hydration mismatches, while edits to pure server-only helpers outside `ctxB`'s import graph incur zero unnecessary SSR rebuilds.
+
 ## [10.1.2] - 2026-12-12
 
 ### Fixed
