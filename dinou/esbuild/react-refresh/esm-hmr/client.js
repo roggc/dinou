@@ -143,12 +143,39 @@ socket.addEventListener("message", ({ data: _data }) => {
   if (!_data) return;
 
   const data = JSON.parse(_data);
+  if (data.type === "overlay-disabled") {
+    if (typeof window !== "undefined") {
+      window.__DINOU_DEV_OVERLAY_DISABLED__ = true;
+      window.__DINOU_DEV_OVERLAY__?.disable?.();
+    }
+    return;
+  }
+  if (data.type === "build-error") {
+    if (typeof window !== "undefined" && window.__DINOU_DEV_OVERLAY__?.show) {
+      window.__DINOU_DEV_OVERLAY__.show(
+        Array.isArray(data.errors) && data.errors.length > 0 ? data.errors : data.error,
+      );
+    }
+    return;
+  }
+  if (data.type === "build-ok") {
+    if (typeof window !== "undefined" && window.__DINOU_DEV_OVERLAY__?.clear) {
+      window.__DINOU_DEV_OVERLAY__.clear();
+    }
+    return;
+  }
   if (data.type === "reload") {
+    if (typeof window !== "undefined" && window.__DINOU_DEV_OVERLAY__?.clear) {
+      window.__DINOU_DEV_OVERLAY__.clear();
+    }
     reload();
     return;
   }
 
   if (data.type === "rsc-update") {
+    if (typeof window !== "undefined") {
+      window.__DINOU_DEV_OVERLAY__?.clearRuntime?.();
+    }
     if (typeof window !== "undefined" && typeof window.__DINOU_ROUTER_REFRESH__ === "function") {
       const refreshLayout = Boolean(
         data.layout ||
@@ -221,6 +248,9 @@ socket.addEventListener("message", ({ data: _data }) => {
         if (isDebug) console.warn(`⏱️ [BROWSER HMR] applyUpdate returned false, falling back to full reload!`);
         reload();
       } else {
+        if (typeof window !== "undefined") {
+          window.__DINOU_DEV_OVERLAY__?.clearRuntime?.();
+        }
         if (isDebug) {
           console.log(`⏱️ [BROWSER HMR] Fast Refresh finished applying in ${Date.now() - tRecv}ms!`);
         } else {

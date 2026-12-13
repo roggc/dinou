@@ -6863,6 +6863,12 @@ async function handleRequestInner(request, platformContext = {}, cspNonceHolder 
               ].filter(Boolean)
             : [clientEntry];
 
+          if (
+            isDevelopment &&
+            (process.env.DINOU_DEV_OVERLAY === "false" || process.env.DINOU_DEV_OVERLAY === "0")
+          ) {
+            bootstrapScriptContent += `window.__DINOU_DEV_OVERLAY_DISABLED__ = true;\n`;
+          }
           if (isDevelopment && !isWebpack) {
             const hmrPort = process.env.HMR_PORT || (Number(process.env.PORT || 3000) + 1);
             bootstrapScriptContent += `window.$RefreshReg$ = window.$RefreshReg$ || function() {};\n`;
@@ -7070,6 +7076,12 @@ async function handleRequestInner(request, platformContext = {}, cspNonceHolder 
             if (isDevelopment) {
               const isStrictMode = dinouConfig?.reactStrictMode !== false;
               errorBootstrapScript += `window.__DINOU_STRICT_MODE__ = ${isStrictMode ? "true" : "false"};\n`;
+              if (
+                process.env.DINOU_DEV_OVERLAY === "false" ||
+                process.env.DINOU_DEV_OVERLAY === "0"
+              ) {
+                errorBootstrapScript += `window.__DINOU_DEV_OVERLAY_DISABLED__ = true;\n`;
+              }
             }
             if (isDevelopment && !isWebpack) {
               const hmrPort = process.env.HMR_PORT || (Number(process.env.PORT || 3000) + 1);

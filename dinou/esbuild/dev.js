@@ -30,6 +30,8 @@ export async function startEsbuildDev(options = {}) {
   const onRebuilt = options.onRebuilt || (() => {});
   const onBuildStart = options.onBuildStart || (() => {});
   const onBuildEnd = options.onBuildEnd || (() => {});
+  const onBuildError = options.onBuildError || (() => {});
+  const onBuildSuccess = options.onBuildSuccess || (() => {});
   const outdir = ".dinou/public";
   if (typeof globalThis !== "undefined") {
     if (globalThis.__DINOU_MEM_FILES__) {
@@ -133,7 +135,14 @@ export async function startEsbuildDev(options = {}) {
       serverFiles.map((f) => normalizePath(path.resolve(f)))
     );
 
-    await syncAllSwcFiles(path.resolve(process.cwd(), "src"), process.cwd());
+    recentSwcErrors.clear();
+    await syncAllSwcFiles(path.resolve(process.cwd(), "src"), process.cwd(), {
+      onTransformError: (err, srcPath, mirrorPath) => {
+        if (mirrorPath) {
+          recentSwcErrors.set(normKey(mirrorPath), { err, srcPath });
+        }
+      },
+    });
 
     const componentEntryPoints = [...esbuildEntries].reduce((acc, dCE) => {
       const mirrorPath = getMirrorPath(dCE.absPath, process.cwd());
@@ -223,14 +232,36 @@ export async function startEsbuildDev(options = {}) {
       if (buildPromise) {
         await buildPromise;
       }
+      onBuildSuccess("client");
     } catch (err) {
       console.error("Error recreating context:", err);
+      onBuildError(resolveClientBuildError(err), "client");
       if (activeBuildResolve) {
         const res = activeBuildResolve;
         activeBuildResolve = null;
         res();
       }
     }
+  }
+
+  const recentSwcErrors = new Map();
+
+  function resolveClientBuildError(err) {
+    const firstLocFile = err?.errors?.[0]?.location?.file;
+    if (firstLocFile && typeof firstLocFile === "string") {
+      const absErrFile = path.resolve(process.cwd(), firstLocFile);
+      const swcEntry = recentSwcErrors.get(normKey(absErrFile));
+      if (swcEntry && swcEntry.err) {
+        const wrapped =
+          swcEntry.err instanceof Error
+            ? swcEntry.err
+            : new Error(String(swcEntry.err));
+        wrapped.__dinouSourceFile = swcEntry.srcPath;
+        wrapped.__dinouIsSwcError = true;
+        return wrapped;
+      }
+    }
+    return err;
   }
 
   const normKey = (p) => {
@@ -299,12 +330,27 @@ export async function startEsbuildDev(options = {}) {
             if (jsTsFiles.length > 0) {
               const tSwc0 = Date.now();
               swcMirrors = await Promise.all(
-                jsTsFiles.map((fp) =>
-                  transformToDisk(fp, process.cwd()).catch((err) => {
-                    console.error("❌ [Esbuild Dev] SWC transform error:", err);
-                    return null;
+                jsTsFiles.map((fp) => {
+                  let hadSwcErr = false;
+                  return transformToDisk(fp, process.cwd(), {
+                    onTransformError: (err, srcPath, mirrorPath) => {
+                      hadSwcErr = true;
+                      if (mirrorPath) {
+                        recentSwcErrors.set(normKey(mirrorPath), { err, srcPath });
+                      }
+                    },
                   })
-                )
+                    .then((mirrorPath) => {
+                      if (!hadSwcErr && mirrorPath) {
+                        recentSwcErrors.delete(normKey(mirrorPath));
+                      }
+                      return mirrorPath;
+                    })
+                    .catch((err) => {
+                      console.error("❌ [Esbuild Dev] SWC transform error:", err);
+                      return null;
+                    });
+                })
               );
               globalThis.__DINOU_SWC_TIME__ = Date.now() - tSwc0;
               globalThis.__DINOU_SWC_COUNT__ = jsTsFiles.length;
@@ -327,10 +373,12 @@ export async function startEsbuildDev(options = {}) {
                 .rebuild()
                 .then((result) => {
                   globalThis.__ESBUILD_CORE_TIME__ = Date.now() - t0;
+                  onBuildSuccess("client");
                   return result;
                 })
                 .catch((err) => {
                   console.error("❌ [Esbuild Dev] Rebuild error:", err);
+                  onBuildError(resolveClientBuildError(err), "client");
                   return undefined;
                 });
             }
@@ -420,9 +468,12 @@ export async function startEsbuildDev(options = {}) {
     refreshStyles: async () => {
       if (typeof cssRefreshRef.refresh === "function") {
         try {
-          return await cssRefreshRef.refresh();
+          const res = await cssRefreshRef.refresh();
+          onBuildSuccess("css");
+          return res;
         } catch (err) {
           console.error("❌ [Esbuild Dev] CSS refresh error:", err);
+          onBuildError(err, "css");
         }
       }
       return false;

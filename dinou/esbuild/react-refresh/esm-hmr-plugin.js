@@ -171,11 +171,15 @@ export default function esmHmrPlugin({
 
       build.onEnd(async (result) => {
         if (!result || !result.outputFiles) return;
-        const clientPath = path.resolve(
-          path.dirname(fileURLToPath(import.meta.url)),
-          "./esm-hmr/client.js",
-        );
+        const pluginDir = path.dirname(fileURLToPath(import.meta.url));
+        const clientPath = path.resolve(pluginDir, "./esm-hmr/client.js");
+        const overlayPath = path.resolve(pluginDir, "../../core/dev-error-overlay.js");
         let clientCode = await fs.readFile(clientPath, "utf8");
+        try {
+          const rawOverlay = await fs.readFile(overlayPath, "utf8");
+          const inlineOverlay = rawOverlay.replace(/^export\s+(?=function\s)/gm, "");
+          clientCode = inlineOverlay + "\n" + clientCode;
+        } catch (e) {}
         const isDebug =
           process.env.DINOU_DEBUG === "true" ||
           process.env.DINOU_DEBUG === "1" ||

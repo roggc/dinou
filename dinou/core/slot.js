@@ -107,6 +107,7 @@ export function DefaultDevError({ error }) {
   return createElement(
     "div",
     {
+      "data-dinou-dev-error-screen": isDev ? "true" : undefined,
       style: {
         fontFamily: "system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif",
         padding: "32px",

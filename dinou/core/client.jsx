@@ -1632,6 +1632,7 @@ class ErrorBoundary extends Component {
             }}
           >
             <div
+              data-dinou-dev-error-screen={isDev ? "true" : undefined}
               style={{
                 fontFamily: "system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif",
                 padding: "32px",
@@ -2186,7 +2187,7 @@ const app = useStrictMode
   ? createElement(StrictMode, null, routerElement)
   : routerElement;
 
-const onRecoverableError = (error) => {
+const onRecoverableError = (error, errorInfo) => {
   if (isStaticExportUnloading()) {
     return;
   }
@@ -2204,6 +2205,14 @@ const onRecoverableError = (error) => {
     return;
   }
 
+  if (process.env.NODE_ENV !== "production" && typeof window !== "undefined") {
+    window.__DINOU_DEV_OVERLAY__?.reportRuntime?.(error, {
+      kind: "recoverable",
+      source: "React Recoverable",
+      componentStack: errorInfo?.componentStack || "",
+    });
+  }
+
   if (typeof reportError === "function") {
     reportError(error);
   } else {
@@ -2211,13 +2220,20 @@ const onRecoverableError = (error) => {
   }
 };
 
-const onUncaughtError = (error) => {
+const onUncaughtError = (error, errorInfo) => {
   if (isStaticExportUnloading()) {
     return;
   }
   if (isNavigationAbortError(error)) {
     return;
   }
+  if (process.env.NODE_ENV !== "production" && typeof window !== "undefined") {
+    window.__DINOU_DEV_OVERLAY__?.reportRuntime?.(error, {
+      kind: "uncaught",
+      source: "Uncaught Render Error",
+      componentStack: errorInfo?.componentStack || "",
+    });
+  }
   if (typeof reportError === "function") {
     reportError(error);
   } else {
@@ -2225,7 +2241,7 @@ const onUncaughtError = (error) => {
   }
 };
 
-const onCaughtError = (error) => {
+const onCaughtError = (error, errorInfo) => {
   if (isStaticExportUnloading()) {
     return;
   }
@@ -2234,6 +2250,13 @@ const onCaughtError = (error) => {
   }
   if (error && error.isDinouNavError) {
     return;
+  }
+  if (process.env.NODE_ENV !== "production" && typeof window !== "undefined") {
+    window.__DINOU_DEV_OVERLAY__?.reportRuntime?.(error, {
+      kind: "caught",
+      source: "Caught by ErrorBoundary",
+      componentStack: errorInfo?.componentStack || "",
+    });
   }
   console.error(error);
 };

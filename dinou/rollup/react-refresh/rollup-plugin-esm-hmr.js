@@ -86,7 +86,13 @@ function esmHmrPlugin() {
 
     generateBundle(options, bundle) {
       const clientPath = path.resolve(__dirname, "./esm-hmr/client.js");
+      const overlayPath = path.resolve(__dirname, "../../core/dev-error-overlay.js");
       let clientSource = fs.readFileSync(clientPath, "utf-8");
+      try {
+        const rawOverlay = fs.readFileSync(overlayPath, "utf-8");
+        const inlineOverlay = rawOverlay.replace(/^export\s+(?=function\s)/gm, "");
+        clientSource = inlineOverlay + "\n" + clientSource;
+      } catch (e) {}
       const isDebug =
         process.env.DINOU_DEBUG === "true" ||
         process.env.DINOU_DEBUG === "1" ||

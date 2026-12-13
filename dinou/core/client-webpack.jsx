@@ -1632,6 +1632,7 @@ class ErrorBoundary extends Component {
             }}
           >
             <div
+              data-dinou-dev-error-screen={isDev ? "true" : undefined}
               style={{
                 fontFamily: "system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif",
                 padding: "32px",
@@ -2185,7 +2186,23 @@ const app = useStrictMode
   ? createElement(StrictMode, null, routerElement)
   : routerElement;
 
-const onRecoverableError = (error) => {
+let webpackDevOverlayPromise = null;
+if (process.env.NODE_ENV !== "production" && typeof window !== "undefined") {
+  webpackDevOverlayPromise = import(/* webpackMode: "eager" */ "./dev-error-overlay.js").catch(
+    () => null,
+  );
+}
+
+const reportWebpackDevRuntime = (error, meta) => {
+  if (process.env.NODE_ENV === "production" || typeof window === "undefined") return;
+  if (window.__DINOU_DEV_OVERLAY__?.reportRuntime) {
+    window.__DINOU_DEV_OVERLAY__.reportRuntime(error, meta);
+  } else if (webpackDevOverlayPromise) {
+    webpackDevOverlayPromise.then((mod) => mod?.reportDinouRuntimeError?.(error, meta));
+  }
+};
+
+const onRecoverableError = (error, errorInfo) => {
   if (isStaticExportUnloading()) {
     return;
   }
@@ -2202,6 +2219,12 @@ const onRecoverableError = (error) => {
     return;
   }
 
+  reportWebpackDevRuntime(error, {
+    kind: "recoverable",
+    source: "React Recoverable",
+    componentStack: errorInfo?.componentStack || "",
+  });
+
   if (typeof reportError === "function") {
     reportError(error);
   } else {
@@ -2209,13 +2232,18 @@ const onRecoverableError = (error) => {
   }
 };
 
-const onUncaughtError = (error) => {
+const onUncaughtError = (error, errorInfo) => {
   if (isStaticExportUnloading()) {
     return;
   }
   if (isNavigationAbortError(error)) {
     return;
   }
+  reportWebpackDevRuntime(error, {
+    kind: "uncaught",
+    source: "Uncaught Render Error",
+    componentStack: errorInfo?.componentStack || "",
+  });
   if (typeof reportError === "function") {
     reportError(error);
   } else {
@@ -2223,7 +2251,7 @@ const onUncaughtError = (error) => {
   }
 };
 
-const onCaughtError = (error) => {
+const onCaughtError = (error, errorInfo) => {
   if (isStaticExportUnloading()) {
     return;
   }
@@ -2233,6 +2261,11 @@ const onCaughtError = (error) => {
   if (error && error.isDinouNavError) {
     return;
   }
+  reportWebpackDevRuntime(error, {
+    kind: "caught",
+    source: "Caught by ErrorBoundary",
+    componentStack: errorInfo?.componentStack || "",
+  });
   console.error(error);
 };
 
@@ -2273,6 +2306,9 @@ if (
     const wsProtocol = window.location.protocol === "https:" ? "wss:" : "ws:";
     const wsUrl = `${wsProtocol}//${window.location.hostname}:${hmrPort}/ws`;
     const ws = new WebSocket(wsUrl);
+    const devOverlayPromise =
+      webpackDevOverlayPromise ||
+      import(/* webpackMode: "eager" */ "./dev-error-overlay.js").catch(() => null);
 
     const applyStyleUpdate = (targetUrl) => {
       const cleanTarget = targetUrl ? targetUrl.split("?")[0] : "";
@@ -2304,7 +2340,23 @@ if (
         }
         if (parsed.type === "dinou-hmr" && parsed.data) {
           const msg = parsed.data;
+          if (msg.type === "overlay-disabled") {
+            window.__DINOU_DEV_OVERLAY_DISABLED__ = true;
+            window.__DINOU_DEV_OVERLAY__?.disable?.();
+            return;
+          }
+          if (msg.type === "build-error") {
+            const payload =
+              Array.isArray(msg.errors) && msg.errors.length > 0 ? msg.errors : msg.error;
+            devOverlayPromise.then((mod) => mod?.showDinouBuildErrorOverlay?.(payload));
+            return;
+          }
+          if (msg.type === "build-ok") {
+            devOverlayPromise.then((mod) => mod?.clearDinouBuildErrorOverlay?.());
+            return;
+          }
           if (msg.type === "reload") {
+            window.__DINOU_DEV_OVERLAY__?.clear?.();
             window.location.reload();
             return;
           }
@@ -2313,6 +2365,7 @@ if (
             return;
           }
           if (msg.type === "rsc-update") {
+            window.__DINOU_DEV_OVERLAY__?.clearRuntime?.();
             if (typeof window.__DINOU_ROUTER_REFRESH__ === "function") {
               const refreshLayout = Boolean(
                 msg.layout ||
