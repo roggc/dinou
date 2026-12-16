@@ -1052,11 +1052,27 @@ async function revalidatePage(reqPath, internalOptions = {}) {
             }
             currentMeta.ppr = true;
             currentMeta.pagePpr = Boolean(isPagePpr);
+            const hasScopedLayoutHoles =
+              leafHoles.length === 0 ||
+              leafHoles.every((h) => String(h).startsWith("ppr-hole-l-"));
             const mergedHoles =
-              onlyRefreshSlots && Array.isArray(currentMeta.holes)
-                ? currentMeta.holes
+              onlyRefreshSlots && didSpliceOnlyPageSlots && Array.isArray(currentMeta.holes)
+                ? hasScopedLayoutHoles
+                  ? Array.from(
+                      new Set([
+                        ...leafHoles,
+                        ...currentMeta.holes.filter(
+                          (h) => !String(h).startsWith("ppr-hole-l-")
+                        ),
+                      ])
+                    )
+                  : currentMeta.holes
                 : Array.from(new Set([...leafHoles, ...pageHoles]));
-            if (mergedHoles.length > 0 || !Array.isArray(currentMeta.holes)) {
+            if (
+              mergedHoles.length > 0 ||
+              !didSpliceOnlyPageSlots ||
+              !Array.isArray(currentMeta.holes)
+            ) {
               currentMeta.holes = mergedHoles;
             }
           } else {
@@ -1662,13 +1678,14 @@ async function revalidateLayout(reqPath, internalOptions = {}) {
   const targetPath = normalizeRevalidatePath(reqPath);
   const onlyRefreshSlots = Boolean(internalOptions?.onlyRefreshSlots);
   const onlyIfExpired = Boolean(internalOptions?.onlyIfExpired);
+  const onlyIfMissing = Boolean(internalOptions?.onlyIfMissing);
   const recomposeOnly = Boolean(internalOptions?.recomposeOnly);
   const forceNewPass = Boolean(internalOptions?.forceNewPass);
   const retryDepth = Number(internalOptions?._retryDepth || 0);
-  if (!onlyIfExpired && !onlyRefreshSlots) {
+  if (!onlyIfExpired && !onlyRefreshSlots && !onlyIfMissing) {
     recordClientRevalidationHint("layout", targetPath);
   }
-  const inFlightKey = `${targetPath}:${recomposeOnly ? "recompose" : onlyRefreshSlots ? "slots" : "full"}:${onlyIfExpired ? "ttl" : "force"}`;
+  const inFlightKey = `${targetPath}:${recomposeOnly ? "recompose" : onlyRefreshSlots ? "slots" : "full"}:${onlyIfMissing ? "isg" : onlyIfExpired ? "ttl" : "force"}`;
   // Never await an outer queued inflightLayoutRevalidations promise when already inside
   // revalQueueStorage (e.g. revalidatePage holding revalState.queue calling nested revalidateLayout),
   // or a concurrent caller queued behind us on revalState.queue would permanently deadlock the queue.
@@ -1769,6 +1786,10 @@ async function revalidateLayout(reqPath, internalOptions = {}) {
       } catch (e) {}
 
       if (isTargetLayoutDynamic) {
+        return false;
+      }
+
+      if (onlyIfMissing && hasCachedMeta) {
         return false;
       }
 
@@ -2256,7 +2277,7 @@ async function revalidateLayout(reqPath, internalOptions = {}) {
           }
           return false;
         }
-        if (!isEdgeRuntime()) {
+        if (!isEdgeRuntime() && !(onlyIfMissing && !cached && !hasCachedMeta)) {
           await Promise.all(
             [layoutRscKey, layoutMetaKey, shellLayoutKey, shellLayoutOwnKey].map((k) =>
               Promise.resolve(storage.delete(k)).catch(() => {})

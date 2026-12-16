@@ -4251,7 +4251,7 @@ async function handleRequestInner(request, platformContext = {}, cspNonceHolder 
                   const lRscKey = entry.cleanLayoutKey
                     ? `${entry.cleanLayoutKey}/layout.rsc`
                     : "layout.rsc";
-                  const lMeta = entry._hasPrefetchedMeta
+                  let lMeta = entry._hasPrefetchedMeta
                     ? entry._prefetchedMeta
                     : await readMetaFromStorage(
                         storage,
@@ -4260,6 +4260,30 @@ async function handleRequestInner(request, platformContext = {}, cspNonceHolder 
                         platformContext,
                         request.url
                       );
+                  if (
+                    !isOld &&
+                    !causalBuildId &&
+                    !lCfg.isDynamic &&
+                    !lMeta &&
+                    lCfg.allowISG !== false &&
+                    !isPathBlocked
+                  ) {
+                    try {
+                      const { revalidateLayout } = await import("./cache-revalidate.js");
+                      await revalidateLayout(entry.layoutRoutePath, {
+                        onlyIfMissing: true,
+                      });
+                      lMeta = await readMetaFromStorage(
+                        storage,
+                        lMetaKey,
+                        lRscKey,
+                        platformContext,
+                        request.url
+                      );
+                      entry._prefetchedMeta = lMeta;
+                      entry._hasPrefetchedMeta = true;
+                    } catch (coldLayoutErr) {}
+                  }
                   const isLevelCausalOldDynamic = Boolean(
                     lMeta?.dynamic &&
                       !lCfg.isDynamic &&
@@ -4369,6 +4393,30 @@ async function handleRequestInner(request, platformContext = {}, cspNonceHolder 
                         platformContext,
                         request.url
                       );
+                  if (
+                    !isOld &&
+                    !causalBuildId &&
+                    !lCfg.isDynamic &&
+                    !lMeta &&
+                    lCfg.allowISG !== false &&
+                    !isPathBlocked
+                  ) {
+                    try {
+                      const { revalidateLayout } = await import("./cache-revalidate.js");
+                      await revalidateLayout(entry.layoutRoutePath, {
+                        onlyIfMissing: true,
+                      });
+                      lMeta = await readMetaFromStorage(
+                        storage,
+                        lMetaKey,
+                        lRscKey,
+                        platformContext,
+                        request.url
+                      );
+                      entry._prefetchedMeta = lMeta;
+                      entry._hasPrefetchedMeta = true;
+                    } catch (coldLayoutErr) {}
+                  }
                   const isLevelCausalOldDynamic = Boolean(
                     lMeta?.dynamic &&
                       !lCfg.isDynamic &&
@@ -4376,7 +4424,7 @@ async function handleRequestInner(request, platformContext = {}, cspNonceHolder 
                         (causalBuildId !== null &&
                           Number(lMeta.generatedAt || 0) > causalBuildId))
                   );
-                  if (lCfg.isDynamic || (lMeta?.dynamic && !isLevelCausalOldDynamic)) {
+                  if (lCfg.isDynamic || (lMeta?.dynamic && !isLevelCausalOldDynamic) || !lMeta) {
                     try {
                       const single = await renderSingleLayoutLevel(entry, {
                         reqSegments,
@@ -5420,6 +5468,17 @@ async function handleRequestInner(request, platformContext = {}, cspNonceHolder 
                     cachedItem.metadata?.generatedAt,
                   generatedAt: leafLayout.generatedAt,
                 };
+                if (isPprRoute) {
+                  updatedMeta.holes = Array.from(
+                    new Set(
+                      [
+                        ...recomposedHtml.matchAll(
+                          /data-ppr-hole="(ppr-hole-[a-zA-Z0-9_-]+)"/g
+                        ),
+                      ].map((m) => m[1])
+                    )
+                  );
+                }
                 const recomposedEtag =
                   !isPprRoute && (updatedMeta.status || 200) === 200
                     ? computeHtmlEtag(recomposedHtml)
@@ -6342,7 +6401,7 @@ async function handleRequestInner(request, platformContext = {}, cspNonceHolder 
                       const lRscKey = entry.cleanLayoutKey
                         ? `${entry.cleanLayoutKey}/layout.rsc`
                         : "layout.rsc";
-                      const lMeta = !isDevelopment
+                      let lMeta = !isDevelopment
                         ? entry._hasPrefetchedMeta
                           ? entry._prefetchedMeta
                           : await readMetaFromStorage(
@@ -6353,6 +6412,29 @@ async function handleRequestInner(request, platformContext = {}, cspNonceHolder 
                               request.url
                             )
                         : null;
+                      if (
+                        !isDevelopment &&
+                        !entry.isDynamicConfig &&
+                        !lMeta &&
+                        entry._layoutConfig?.allowISG !== false &&
+                        !isPathBlocked
+                      ) {
+                        try {
+                          const { revalidateLayout } = await import("./cache-revalidate.js");
+                          await revalidateLayout(entry.layoutRoutePath, {
+                            onlyIfMissing: true,
+                          });
+                          lMeta = await readMetaFromStorage(
+                            storage,
+                            lMetaKey,
+                            lRscKey,
+                            platformContext,
+                            request.url
+                          );
+                          entry._prefetchedMeta = lMeta;
+                          entry._hasPrefetchedMeta = true;
+                        } catch (coldLayoutErr) {}
+                      }
                       const isEntryDynamic = Boolean(
                         isDevelopment || entry.isDynamicConfig || lMeta?.dynamic || !lMeta
                       );

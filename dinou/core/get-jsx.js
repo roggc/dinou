@@ -10,6 +10,7 @@ import importModule from "./import-module.js";
 import {
   asyncRenderJSXToClientJSX,
   replaceLayoutChildrenPlaceholder,
+  DinouSlotErrorBoundary,
 } from "./render-jsx-to-client-jsx.js";
 import { getLayoutProps, resolveLayoutChainPpr } from "./layout-functions.js";
 import { resolveModulePpr } from "./resolve-module-ppr.js";
@@ -436,6 +437,7 @@ async function getJSX(
         active: true,
         idCount: 0,
         holeCount: 0,
+        pprHoleCount: 0,
         scopePrefix: layoutScope,
       };
 
@@ -459,37 +461,7 @@ async function getJSX(
         const slotParams = slotValue?.slotParams || slotValue?.props?.params || dParams || {};
         const prevSlotIdCount = layoutSegmentStore.idCount;
         const prevSlotHoleCount = layoutSegmentStore.holeCount;
-        try {
-          let elementToRender;
-          if (slotValue && slotValue.slotPath) {
-            const slotModule = await importModule(slotValue.slotPath);
-            const Slot = slotModule.default ?? slotModule;
-            elementToRender = React.createElement(Slot, {
-              params: slotParams,
-              key: slotName,
-            });
-          } else {
-            elementToRender = slotValue;
-          }
-          elementToRender = markLayoutRootElement(
-            elementToRender,
-            layoutEffectivePpr,
-            layoutScope,
-          );
-          const resolvedSlot = options?.skipLayoutProbe ? elementToRender : await runInLayoutSegment(
-            () => asyncRenderJSXToClientJSX(elementToRender),
-            layoutSegmentStore
-          );
-          updatedSlotElement =
-            isPprBuildActive() || Boolean(getPprStore())
-              ? elementToRender
-              : resolvedSlot;
-        } catch (e) {
-          if (e && e.$$type === "dinou-internal-redirect") {
-            throw e;
-          }
-          layoutSegmentStore.idCount = prevSlotIdCount;
-          layoutSegmentStore.holeCount = prevSlotHoleCount;
+        const buildSlotErrorFallback = async (e) => {
           if (slotFilePath) {
             const realSlotFolder = path.dirname(slotFilePath);
 
@@ -519,23 +491,67 @@ async function getJSX(
                 stack: isDevelopment ? e?.stack : undefined,
               };
 
-              updatedSlotElement = React.createElement(SlotError, {
+              return React.createElement(SlotError, {
                 params: slotErrorParams,
                 key: slotName,
                 error: serializedError,
               });
-            } else {
-              console.warn(
-                `[Dinou] Slot @${slotName} failed and does not have error.tsx`,
-              );
-              updatedSlotElement = null;
             }
-          } else {
-            console.error(
-              `[Dinou] Could not locate the path of the slot @${slotName}`,
+            console.warn(
+              `[Dinou] Slot @${slotName} failed and does not have error.tsx`,
             );
-            updatedSlotElement = null;
+            return null;
           }
+          console.error(
+            `[Dinou] Could not locate the path of the slot @${slotName}`,
+          );
+          return null;
+        };
+        try {
+          let elementToRender;
+          if (slotValue && slotValue.slotPath) {
+            const slotModule = await importModule(slotValue.slotPath);
+            const Slot = slotModule.default ?? slotModule;
+            elementToRender = React.createElement(Slot, {
+              params: slotParams,
+              key: slotName,
+            });
+          } else {
+            elementToRender = slotValue;
+          }
+          elementToRender = markLayoutRootElement(
+            elementToRender,
+            layoutEffectivePpr,
+            layoutScope,
+          );
+          if (options?.skipLayoutProbe) {
+            updatedSlotElement = elementToRender;
+          } else if (
+            (isPprBuildActive() || Boolean(getPprStore())) &&
+            layoutEffectivePpr
+          ) {
+            updatedSlotElement = React.createElement(DinouSlotErrorBoundary, {
+              key: slotName,
+              slotElement: elementToRender,
+              onError: buildSlotErrorFallback,
+            });
+          } else {
+            const resolvedSlot = await runInLayoutSegment(
+              () => asyncRenderJSXToClientJSX(elementToRender),
+              layoutSegmentStore
+            );
+            updatedSlotElement =
+              isPprBuildActive() || Boolean(getPprStore())
+                ? elementToRender
+                : resolvedSlot;
+          }
+        } catch (e) {
+          if (e && e.$$type === "dinou-internal-redirect") {
+            throw e;
+          }
+          layoutSegmentStore.idCount = prevSlotIdCount;
+          layoutSegmentStore.holeCount = prevSlotHoleCount;
+          updatedSlotElement = await buildSlotErrorFallback(e);
         } finally {
           updatedSlots[slotName] = updatedSlotElement;
         }
