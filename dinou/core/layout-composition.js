@@ -12,6 +12,7 @@ import { getLayoutProps, resolveLayoutChainPpr } from "./layout-functions.js";
 import {
   asyncRenderJSXToClientJSX,
   replaceLayoutChildrenPlaceholder,
+  DinouSlotErrorBoundary,
 } from "./render-jsx-to-client-jsx.js";
 import {
   markLayoutRootElement,
@@ -231,6 +232,7 @@ async function renderSingleLayoutLevel(entry, options = {}) {
       active: true,
       idCount: 0,
       holeCount: 0,
+      pprHoleCount: 0,
       scopePrefix: sanitizeLayoutScope(entry.cleanLayoutKey),
     });
 
@@ -254,32 +256,7 @@ async function renderSingleLayoutLevel(entry, options = {}) {
       const slotParams = slotValue?.slotParams || slotValue?.props?.params || dParams || {};
       const prevSlotIdCount = layoutSegmentStore.idCount;
       const prevSlotHoleCount = layoutSegmentStore.holeCount;
-      try {
-        let elementToRender;
-        if (slotValue && slotValue.slotPath) {
-          const slotModule = await importModule(slotValue.slotPath);
-          const Slot = slotModule.default ?? slotModule;
-          elementToRender = React.createElement(Slot, {
-            params: slotParams,
-            key: slotName,
-          });
-        } else {
-          elementToRender = slotValue;
-        }
-        elementToRender = markLayoutRootElement(
-          elementToRender,
-          layoutEffectivePpr,
-          sanitizeLayoutScope(entry.cleanLayoutKey)
-        );
-        const resolvedSlot = await runInLayoutSegment(
-          () => asyncRenderJSXToClientJSX(elementToRender),
-          layoutSegmentStore
-        );
-        updatedSlotElement =
-          usePprContext && layoutEffectivePpr ? elementToRender : resolvedSlot;
-      } catch (e) {
-        layoutSegmentStore.idCount = prevSlotIdCount;
-        layoutSegmentStore.holeCount = prevSlotHoleCount;
+      const buildSlotErrorFallback = async (e) => {
         if (slotFilePath) {
           const realSlotFolder = path.dirname(slotFilePath);
           const [slotErrorPath, slotErrorParams] = getFilePathAndDynamicParams(
@@ -304,17 +281,51 @@ async function renderSingleLayoutLevel(entry, options = {}) {
               ...(typeof e?.digest === "string" ? { digest: e.digest } : {}),
               stack: isDevelopment ? e?.stack : undefined,
             };
-            updatedSlotElement = React.createElement(SlotError, {
+            return React.createElement(SlotError, {
               params: slotErrorParams,
               key: slotName,
               error: serializedError,
             });
-          } else {
-            updatedSlotElement = null;
           }
-        } else {
-          updatedSlotElement = null;
         }
+        return null;
+      };
+      try {
+        let elementToRender;
+        if (slotValue && slotValue.slotPath) {
+          const slotModule = await importModule(slotValue.slotPath);
+          const Slot = slotModule.default ?? slotModule;
+          elementToRender = React.createElement(Slot, {
+            params: slotParams,
+            key: slotName,
+          });
+        } else {
+          elementToRender = slotValue;
+        }
+        elementToRender = markLayoutRootElement(
+          elementToRender,
+          layoutEffectivePpr,
+          sanitizeLayoutScope(entry.cleanLayoutKey)
+        );
+        if (usePprContext && layoutEffectivePpr) {
+          // Defer @slot execution until the real layout PPR pass so it runs at the
+          // exact suspenseDepth where <Layout> mounts `{slot}` (avoiding premature
+          // DinouCacheSlot caching or false dynamic bailouts at suspenseDepth === 0).
+          updatedSlotElement = React.createElement(DinouSlotErrorBoundary, {
+            key: slotName,
+            slotElement: elementToRender,
+            onError: buildSlotErrorFallback,
+          });
+        } else {
+          updatedSlotElement = await runInLayoutSegment(
+            () => asyncRenderJSXToClientJSX(elementToRender),
+            layoutSegmentStore
+          );
+        }
+      } catch (e) {
+        layoutSegmentStore.idCount = prevSlotIdCount;
+        layoutSegmentStore.holeCount = prevSlotHoleCount;
+        updatedSlotElement = await buildSlotErrorFallback(e);
       } finally {
         updatedSlots[slotName] = updatedSlotElement;
       }
@@ -807,6 +818,7 @@ async function spliceSingleLayoutOwnHoles(entry, storage, options = {}) {
       active: true,
       idCount: 0,
       holeCount: 0,
+      pprHoleCount: 0,
       scopePrefix: sanitizeLayoutScope(key),
     };
     resolvedOwnTree = await runInLayoutSegment(

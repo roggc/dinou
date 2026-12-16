@@ -1,7 +1,10 @@
 import path from "node:path";
 import { existsSync, readdirSync } from "node:fs";
 import React from "react";
-import { asyncRenderJSXToClientJSX } from "./render-jsx-to-client-jsx.js";
+import {
+  asyncRenderJSXToClientJSX,
+  DinouSlotErrorBoundary,
+} from "./render-jsx-to-client-jsx.js";
 import { getFilePathAndDynamicParams } from "./get-file-path-and-dynamic-params.js";
 import importModule from "./import-module.js";
 import { requestStorage } from "./request-context.js";
@@ -28,11 +31,23 @@ import { createBailoutProxy } from "./bailout-proxy.js";
 import { sortEntriesByName } from "./discover-layouts.js";
 
 async function resolveBuildPprForRoute(segments, pagePath, pageFunctionsPath, srcFolder) {
-  const { layoutPprMap, defaultPpr, anyLayoutPpr } = await resolveLayoutChainPpr(
+  const { activeChain, layoutPprMap, defaultPpr, anyLayoutPpr } = await resolveLayoutChainPpr(
     segments || [],
     {},
     srcFolder,
   );
+  const layoutScopeMap = new Map();
+  if (Array.isArray(activeChain)) {
+    for (const entry of activeChain) {
+      const scope = String(entry.cleanLayoutKey || "root").replace(
+        /[^a-zA-Z0-9_-]/g,
+        "_",
+      );
+      layoutScopeMap.set(entry.layoutPath, scope);
+      layoutScopeMap.set(path.normalize(entry.layoutPath), scope);
+      layoutScopeMap.set(entry.layoutPath.replace(/\\/g, "/"), scope);
+    }
+  }
 
   let explicitPagePpr = null;
   if (pageFunctionsPath) {
@@ -55,7 +70,7 @@ async function resolveBuildPprForRoute(segments, pagePath, pageFunctionsPath, sr
     explicitPagePpr !== null ? explicitPagePpr : Boolean(defaultPpr);
   const isRoutePpr = Boolean(pageEffectivePpr || anyLayoutPpr);
 
-  return { isRoutePpr, pageEffectivePpr, layoutPprMap };
+  return { isRoutePpr, pageEffectivePpr, layoutPprMap, layoutScopeMap };
 }
 
 const staticRoutes = new Set();
@@ -934,7 +949,7 @@ async function buildStaticPages(onProgress = null) {
       } catch (e) { }
     }
 
-    const { isRoutePpr: isPpr, pageEffectivePpr, layoutPprMap } =
+    const { isRoutePpr: isPpr, pageEffectivePpr, layoutPprMap, layoutScopeMap } =
       await resolveBuildPprForRoute(segments, pagePath, pageFunctionsPath, srcFolder);
 
     const isPageDynamicForParams = pagePath ? await isDynamicRoute(revalidate, dParams) : false;
@@ -969,6 +984,7 @@ async function buildStaticPages(onProgress = null) {
         ppr: isPpr,
         pagePpr: pageEffectivePpr,
         layoutPprMap,
+        layoutScopeMap,
       });
       const routeName = segments.join("/") ? "/" + segments.join("/") : "/";
       if (typeof onProgress === "function") {
@@ -993,6 +1009,7 @@ async function buildStaticPages(onProgress = null) {
     ppr: pageIsPpr,
     pagePpr: pageEffectivePpr,
     layoutPprMap,
+    layoutScopeMap,
   } of pages) {
     pageIdx++;
     try {
@@ -1229,6 +1246,10 @@ async function buildStaticPages(onProgress = null) {
               const layoutEffectivePpr = layoutPprMap?.has(normLayoutPath)
                 ? Boolean(layoutPprMap.get(normLayoutPath))
                 : Boolean(pageIsPpr);
+              const layoutScope =
+                layoutScopeMap?.get(normLayoutPath) ||
+                layoutScopeMap?.get(layoutPath) ||
+                "root";
               const updatedSlots = {};
               for (const [slotName, slotValue] of Object.entries(slots)) {
                 let updatedSlotElement;
@@ -1237,29 +1258,7 @@ async function buildStaticPages(onProgress = null) {
                   slotValue?.__modulePath ||
                   slotValue?.props?.__modulePath;
                 const slotParams = slotValue?.slotParams || slotValue?.props?.params || {};
-
-                try {
-                  let elementToRender;
-                  if (slotValue && slotValue.slotPath) {
-                    const slotModule = await importModule(slotValue.slotPath);
-                    const Slot = slotModule.default ?? slotModule;
-                    elementToRender = React.createElement(Slot, {
-                      params: slotParams,
-                      key: slotName,
-                    });
-                  } else {
-                    elementToRender = {
-                      ...slotValue,
-                      __modulePath: slotFilePath ?? null,
-                    };
-                  }
-                  elementToRender = markLayoutRootElement(
-                    elementToRender,
-                    layoutEffectivePpr,
-                  );
-                  await asyncRenderJSXToClientJSX(elementToRender);
-                  updatedSlotElement = elementToRender;
-                } catch (e) {
+                const buildSlotErrorFallback = async (e) => {
                   if (slotFilePath) {
                     const realSlotFolder = path.dirname(slotFilePath);
                     const [slotErrorPath, slotErrorParams] =
@@ -1285,23 +1284,55 @@ async function buildStaticPages(onProgress = null) {
                         stack: process.env.NODE_ENV !== "production" ? e.stack : undefined,
                       };
 
-                      updatedSlotElement = React.createElement(SlotError, {
+                      return React.createElement(SlotError, {
                         params: slotErrorParams,
                         key: slotName,
                         error: serializedError,
                       });
-                    } else {
-                      console.warn(
-                        `[Dinou Build] Slot @${slotName} failed and does not have error.tsx`,
-                      );
-                      updatedSlotElement = null;
                     }
-                  } else {
-                    console.error(
-                      `[Dinou Build] Slot @${slotName} failed and has no module path`,
+                    console.warn(
+                      `[Dinou Build] Slot @${slotName} failed and does not have error.tsx`,
                     );
-                    updatedSlotElement = null;
+                    return null;
                   }
+                  console.error(
+                    `[Dinou Build] Slot @${slotName} failed and has no module path`,
+                  );
+                  return null;
+                };
+
+                try {
+                  let elementToRender;
+                  if (slotValue && slotValue.slotPath) {
+                    const slotModule = await importModule(slotValue.slotPath);
+                    const Slot = slotModule.default ?? slotModule;
+                    elementToRender = React.createElement(Slot, {
+                      params: slotParams,
+                      key: slotName,
+                    });
+                  } else {
+                    elementToRender = {
+                      ...slotValue,
+                      __modulePath: slotFilePath ?? null,
+                    };
+                  }
+                  elementToRender = markLayoutRootElement(
+                    elementToRender,
+                    layoutEffectivePpr,
+                    layoutScope,
+                  );
+                  if (layoutEffectivePpr) {
+                    updatedSlotElement = React.createElement(DinouSlotErrorBoundary, {
+                      key: slotName,
+                      slotElement: elementToRender,
+                      onError: buildSlotErrorFallback,
+                    });
+                  } else {
+                    await asyncRenderJSXToClientJSX(elementToRender);
+                    updatedSlotElement = elementToRender;
+                  }
+                } catch (e) {
+                  updatedSlotElement = await buildSlotErrorFallback(e);
                 }
                 updatedSlots[slotName] = updatedSlotElement;
                 if (mockRes._redirectUrl || mockContext._hasRedirected) {
@@ -1320,6 +1351,7 @@ async function buildStaticPages(onProgress = null) {
               jsx = markLayoutRootElement(
                 { ...React.createElement(Layout, props, jsx), __modulePath: layoutPath },
                 layoutEffectivePpr,
+                layoutScope,
               );
               if (resetLayoutPath) {
                 break;
@@ -1571,6 +1603,7 @@ async function buildStaticPage(reqPath, isDynamic = null) {
       pageIsPpr = pprInfo.isRoutePpr;
       pageEffectivePpr = pprInfo.pageEffectivePpr;
       const layoutPprMap = pprInfo.layoutPprMap;
+      const layoutScopeMap = pprInfo.layoutScopeMap;
 
       return await runWithPprContext({ isPpr: pageIsPpr }, async () => {
         let props = { params: dParams };
@@ -1639,6 +1672,10 @@ async function buildStaticPage(reqPath, isDynamic = null) {
               const layoutEffectivePpr = layoutPprMap?.has(normLayoutPath)
                 ? Boolean(layoutPprMap.get(normLayoutPath))
                 : Boolean(pageIsPpr);
+              const layoutScope =
+                layoutScopeMap?.get(normLayoutPath) ||
+                layoutScopeMap?.get(layoutPath) ||
+                "root";
               const updatedSlots = {};
               for (const [slotName, slotValue] of Object.entries(slots)) {
                 let updatedSlotElement;
@@ -1647,29 +1684,7 @@ async function buildStaticPage(reqPath, isDynamic = null) {
                   slotValue?.__modulePath ||
                   slotValue?.props?.__modulePath;
                 const slotParams = slotValue?.slotParams || slotValue?.props?.params || {};
-
-                try {
-                  let elementToRender;
-                  if (slotValue && slotValue.slotPath) {
-                    const slotModule = await importModule(slotValue.slotPath);
-                    const Slot = slotModule.default ?? slotModule;
-                    elementToRender = React.createElement(Slot, {
-                      params: slotParams,
-                      key: slotName,
-                    });
-                  } else {
-                    elementToRender = {
-                      ...slotValue,
-                      __modulePath: slotFilePath ?? null,
-                    };
-                  }
-                  elementToRender = markLayoutRootElement(
-                    elementToRender,
-                    layoutEffectivePpr,
-                  );
-                  await asyncRenderJSXToClientJSX(elementToRender);
-                  updatedSlotElement = elementToRender;
-                } catch (e) {
+                const buildSlotErrorFallback = async (e) => {
                   if (slotFilePath) {
                     const realSlotFolder = path.dirname(slotFilePath);
                     const [slotErrorPath, slotErrorParams] =
@@ -1695,23 +1710,55 @@ async function buildStaticPage(reqPath, isDynamic = null) {
                         stack: process.env.NODE_ENV !== "production" ? e.stack : undefined,
                       };
 
-                      updatedSlotElement = React.createElement(SlotError, {
+                      return React.createElement(SlotError, {
                         params: slotErrorParams,
                         key: slotName,
                         error: serializedError,
                       });
-                    } else {
-                      console.warn(
-                        `[Dinou Build] Slot @${slotName} failed and does not have error.tsx`,
-                      );
-                      updatedSlotElement = null;
                     }
-                  } else {
-                    console.error(
-                      `[Dinou Build] Slot @${slotName} failed and has no module path`,
+                    console.warn(
+                      `[Dinou Build] Slot @${slotName} failed and does not have error.tsx`,
                     );
-                    updatedSlotElement = null;
+                    return null;
                   }
+                  console.error(
+                    `[Dinou Build] Slot @${slotName} failed and has no module path`,
+                  );
+                  return null;
+                };
+
+                try {
+                  let elementToRender;
+                  if (slotValue && slotValue.slotPath) {
+                    const slotModule = await importModule(slotValue.slotPath);
+                    const Slot = slotModule.default ?? slotModule;
+                    elementToRender = React.createElement(Slot, {
+                      params: slotParams,
+                      key: slotName,
+                    });
+                  } else {
+                    elementToRender = {
+                      ...slotValue,
+                      __modulePath: slotFilePath ?? null,
+                    };
+                  }
+                  elementToRender = markLayoutRootElement(
+                    elementToRender,
+                    layoutEffectivePpr,
+                    layoutScope,
+                  );
+                  if (layoutEffectivePpr) {
+                    updatedSlotElement = React.createElement(DinouSlotErrorBoundary, {
+                      key: slotName,
+                      slotElement: elementToRender,
+                      onError: buildSlotErrorFallback,
+                    });
+                  } else {
+                    await asyncRenderJSXToClientJSX(elementToRender);
+                    updatedSlotElement = elementToRender;
+                  }
+                } catch (e) {
+                  updatedSlotElement = await buildSlotErrorFallback(e);
                 }
                 updatedSlots[slotName] = updatedSlotElement;
                 if (mockRes._redirectUrl || mockContext._hasRedirected) {
@@ -1733,6 +1780,7 @@ async function buildStaticPage(reqPath, isDynamic = null) {
               jsx = markLayoutRootElement(
                 { ...React.createElement(Layout, layoutProps, jsx), __modulePath: layoutPath },
                 layoutEffectivePpr,
+                layoutScope,
               );
               if (resetLayoutPath) {
                 break;

@@ -30,6 +30,7 @@ import {
   consumeComponentNoDynamicFlag,
   isNoDynamicActive,
   isSlotDiscoveryActive,
+  SKIP_STATIC_SUSPENSE_SYMBOL,
 } from "./ppr-context.js";
 import { getContext } from "./request-context.js";
 import { unwrapBailoutProxy } from "./bailout-proxy.js";
@@ -740,6 +741,11 @@ function handlePprThenableAccess(thenable) {
   }
 }
 
+function DinouSlotErrorBoundary(props) {
+  return props?.slotElement ?? null;
+}
+DinouSlotErrorBoundary.$$dinouSlotErrorBoundary = true;
+
 async function asyncRenderJSXToClientJSX(
   jsx,
   key = null,
@@ -747,6 +753,9 @@ async function asyncRenderJSXToClientJSX(
 ) {
   if (isPageRootElement(jsx)) {
     const pagePpr = getPageRootPpr(jsx);
+    const prevPageStore = getActivePageSegmentStore();
+    const pageStore =
+      prevPageStore || { active: true, idCount: 0, holeCount: 0, pprHoleCount: 0 };
     return await runWithSegmentPpr(pagePpr, () =>
       runInPageSegment(async () => {
         const resolved = await asyncRenderJSXToClientJSXInner(
@@ -759,16 +768,28 @@ async function asyncRenderJSXToClientJSX(
           ctx._resolvedPageClientJsx = resolved;
         }
         return resolved;
-      })
+      }, pageStore)
     );
   }
   if (isLayoutRootElement(jsx)) {
     const layoutPpr = getLayoutRootPpr(jsx);
     const layoutScope = getLayoutRootScope(jsx);
     const prevStore = getActiveLayoutSegmentStore();
+    const isSameLayoutScope = Boolean(
+      layoutScope && prevStore && prevStore.scopePrefix === layoutScope
+    );
+    if (isSameLayoutScope && isInsideSuspense()) {
+      return await asyncRenderJSXToClientJSXInner(jsx, key, insideClientProps);
+    }
     const layoutStore =
-      layoutScope && (!prevStore || prevStore.scopePrefix !== layoutScope)
-        ? { active: true, idCount: 0, holeCount: 0, scopePrefix: layoutScope }
+      layoutScope && !isSameLayoutScope
+        ? {
+            active: true,
+            idCount: 0,
+            holeCount: 0,
+            pprHoleCount: 0,
+            scopePrefix: layoutScope,
+          }
         : null;
     return await runWithSegmentPpr(layoutPpr, () =>
       runInLayoutSegment(async () => {
@@ -996,6 +1017,34 @@ async function asyncRenderJSXToClientJSXInner(
           );
         } else if (Component.$$dinouDeferredSuspenseStream) {
           return jsx;
+        } else if (Component.$$dinouSlotErrorBoundary) {
+          try {
+            return await asyncRenderJSXToClientJSX(
+              props?.slotElement,
+              key ?? jsx.key,
+              false
+            );
+          } catch (slotErr) {
+            if (
+              slotErr &&
+              (slotErr.$$typeof === Symbol.for("dinou.ppr.postpone") ||
+                slotErr.$$typeof === Symbol.for("react.postpone") ||
+                slotErr.$$typeof === SKIP_STATIC_SUSPENSE_SYMBOL ||
+                slotErr.$$type === "dinou-internal-redirect" ||
+                typeof slotErr.then === "function")
+            ) {
+              throw slotErr;
+            }
+            const fallbackEl =
+              typeof props?.onError === "function"
+                ? await props.onError(slotErr)
+                : null;
+            return await asyncRenderJSXToClientJSX(
+              fallbackEl,
+              key ?? jsx.key,
+              false
+            );
+          }
         } else {
           // Server component: execute and process
           const returnedJsx = await invokeServerComponentInPpr(Component, () =>
@@ -1096,6 +1145,7 @@ export {
   ensureServerHooksPatched,
   runWithNativeAsyncDispatcherInit,
   replaceLayoutChildrenPlaceholder,
+  DinouSlotErrorBoundary,
 };
 export default {
   asyncRenderJSXToClientJSX,
@@ -1103,4 +1153,5 @@ export default {
   ensureServerHooksPatched,
   runWithNativeAsyncDispatcherInit,
   replaceLayoutChildrenPlaceholder,
+  DinouSlotErrorBoundary,
 };

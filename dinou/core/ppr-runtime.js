@@ -28,6 +28,7 @@ import {
   runInLayoutSegment,
   runInPageSegment,
   getActiveLayoutSegmentStore,
+  allocateScopedPprHoleId,
 } from "./ppr-context.js";
 import { fetchCloudflareDist2Asset } from "./static-assets.js";
 import {
@@ -513,7 +514,11 @@ async function spliceDynamicHolesIntoShell(
       ? await livePageNodeOrFn()
       : livePageNodeOrFn;
 
+  const usesScopedHoleIds =
+    knownHoleIds.size === 0 ||
+    Array.from(knownHoleIds).some((id) => /^ppr-hole-(?:l|p)-/.test(id));
   let holeIndex = Number(startHoleIndex) || 0;
+  const fallbackCounter = { value: 0 };
   const liveHolesMap = new Map();
 
   async function traverseProps(props, inClientProps = false) {
@@ -527,6 +532,45 @@ async function spliceDynamicHolesIntoShell(
   }
 
   async function traverse(current, inClientProps = false) {
+    if (!current || liveHolesMap.size >= knownHoleIds.size) return;
+    if (typeof current === "object") {
+      if (isPageRootElement(current)) {
+        const pageStore = {
+          active: true,
+          idCount: 0,
+          holeCount: 0,
+          pprHoleCount: 0,
+        };
+        await runInPageSegment(
+          () => traverseNode(current, inClientProps),
+          pageStore
+        );
+        return;
+      }
+      if (isLayoutRootElement(current)) {
+        const layoutScope = getLayoutRootScope(current);
+        const prevStore = getActiveLayoutSegmentStore();
+        const layoutStore =
+          layoutScope && (!prevStore || prevStore.scopePrefix !== layoutScope)
+            ? {
+                active: true,
+                idCount: 0,
+                holeCount: 0,
+                pprHoleCount: 0,
+                scopePrefix: layoutScope,
+              }
+            : null;
+        await runInLayoutSegment(
+          () => traverseNode(current, inClientProps),
+          layoutStore
+        );
+        return;
+      }
+    }
+    await traverseNode(current, inClientProps);
+  }
+
+  async function traverseNode(current, inClientProps = false) {
     if (!current || liveHolesMap.size >= knownHoleIds.size) return;
     if (Array.isArray(current)) {
       for (const item of current) {
@@ -639,8 +683,9 @@ async function spliceDynamicHolesIntoShell(
       current?.type === Symbol.for("react.suspense") ||
       current?.type === React.Suspense
     ) {
-      holeIndex++;
-      const currentHoleId = `ppr-hole-${holeIndex}`;
+      const currentHoleId = usesScopedHoleIds
+        ? allocateScopedPprHoleId({ fallbackCounter, trackInPprStore: false })
+        : `ppr-hole-${++holeIndex}`;
       if (knownHoleIds.has(currentHoleId)) {
         const wrappedHole = React.createElement(
           React.Suspense,
@@ -705,6 +750,8 @@ async function streamDynamicHoles(
   shellContext = null
 ) {
   let holeIndex = 0;
+  let boundarySeq = 0;
+  const fallbackCounter = { value: 0 };
   const holePromises = [];
 
   const isAborted =
@@ -730,6 +777,10 @@ async function streamDynamicHoles(
   if (hasExplicitHoles && knownHoleIds.size === 0) {
     return;
   }
+  const usesScopedHoleIds =
+    !hasExplicitHoles ||
+    knownHoleIds.size === 0 ||
+    Array.from(knownHoleIds).some((id) => /^ppr-hole-(?:l|p)-/.test(id));
 
   const clientManifest = getClientManifest();
 
@@ -744,6 +795,45 @@ async function streamDynamicHoles(
   }
 
   async function traverse(current, inClientProps = false) {
+    if (!current || (hasExplicitHoles && holePromises.length >= knownHoleIds.size)) return;
+    if (typeof current === "object") {
+      if (isPageRootElement(current)) {
+        const pageStore = {
+          active: true,
+          idCount: 0,
+          holeCount: 0,
+          pprHoleCount: 0,
+        };
+        await runInPageSegment(
+          () => traverseNode(current, inClientProps),
+          pageStore
+        );
+        return;
+      }
+      if (isLayoutRootElement(current)) {
+        const layoutScope = getLayoutRootScope(current);
+        const prevStore = getActiveLayoutSegmentStore();
+        const layoutStore =
+          layoutScope && (!prevStore || prevStore.scopePrefix !== layoutScope)
+            ? {
+                active: true,
+                idCount: 0,
+                holeCount: 0,
+                pprHoleCount: 0,
+                scopePrefix: layoutScope,
+              }
+            : null;
+        await runInLayoutSegment(
+          () => traverseNode(current, inClientProps),
+          layoutStore
+        );
+        return;
+      }
+    }
+    await traverseNode(current, inClientProps);
+  }
+
+  async function traverseNode(current, inClientProps = false) {
     if (!current || (hasExplicitHoles && holePromises.length >= knownHoleIds.size)) return;
 
     // Handle Arrays (children)
@@ -790,34 +880,17 @@ async function streamDynamicHoles(
 
     // Handle React Server Component function
     if (typeof current?.type === "function") {
-      const runEval = async () => {
-        try {
-          const evaluated = await invokeWithServerHooksDispatcher(() =>
-            current.type(current.props || {})
-          );
-          await traverse(evaluated, false);
-        } catch (err) {
-          if (err && err.$$typeof === SKIP_STATIC_SUSPENSE_SYMBOL) {
-            return;
-          }
-          console.error("[Dinou PPR] Error evaluating component in hole traversal:", err);
+      try {
+        const evaluated = await invokeWithServerHooksDispatcher(() =>
+          current.type(current.props || {})
+        );
+        await traverse(evaluated, false);
+      } catch (err) {
+        if (err && err.$$typeof === SKIP_STATIC_SUSPENSE_SYMBOL) {
+          return;
         }
-      };
-      if (isPageRootElement(current)) {
-        await runInPageSegment(runEval);
-        return;
+        console.error("[Dinou PPR] Error evaluating component in hole traversal:", err);
       }
-      if (isLayoutRootElement(current)) {
-        const layoutScope = getLayoutRootScope(current);
-        const prevStore = getActiveLayoutSegmentStore();
-        const layoutStore =
-          layoutScope && (!prevStore || prevStore.scopePrefix !== layoutScope)
-            ? { active: true, idCount: 0, holeCount: 0, scopePrefix: layoutScope }
-            : null;
-        await runInLayoutSegment(runEval, layoutStore);
-        return;
-      }
-      await runEval();
       return;
     }
 
@@ -887,9 +960,11 @@ async function streamDynamicHoles(
       current?.type === Symbol.for("react.suspense") ||
       current?.type === React.Suspense
     ) {
-      holeIndex++;
-      const currentBoundaryIndex = holeIndex - 1;
-      const currentHoleId = `ppr-hole-${holeIndex}`;
+      boundarySeq++;
+      const currentBoundaryIndex = boundarySeq - 1;
+      const currentHoleId = usesScopedHoleIds
+        ? allocateScopedPprHoleId({ fallbackCounter, trackInPprStore: false })
+        : `ppr-hole-${++holeIndex}`;
 
       // Check if this boundary was registered as a dynamic hole at build time
       const shouldStream = hasExplicitHoles
@@ -1228,10 +1303,16 @@ async function handlePprResume({
         : null;
 
       let holes = Array.isArray(metadata?.holes) ? metadata.holes : null;
-      if ((!holes || holes.length === 0) && typeof shellPrelude === "string") {
-        const extracted = [
-          ...shellPrelude.matchAll(/data-ppr-hole="(ppr-hole-\d+)"/g),
-        ].map((m) => m[1]);
+      if (typeof shellPrelude === "string") {
+        const extracted = Array.from(
+          new Set(
+            [
+              ...shellPrelude.matchAll(
+                /data-ppr-hole="(ppr-hole-[a-zA-Z0-9_-]+)"/g
+              ),
+            ].map((m) => m[1])
+          )
+        );
         if (extracted.length > 0 || Array.isArray(metadata?.holes)) {
           holes = extracted;
         }
@@ -1326,7 +1407,7 @@ async function handlePprResume({
               ? new Set(
                   [
                     ...shellPrelude.matchAll(
-                      /data-ppr-static-parent="(ppr-hole-\d+)"/g
+                      /data-ppr-static-parent="(ppr-hole-[a-zA-Z0-9_-]+)"/g
                     ),
                   ].map((m) => m[1])
                 )

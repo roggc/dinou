@@ -271,7 +271,8 @@ export function isLayoutChildrenPlaceholder(el) {
 export function runInPageSegment(callback, storeOverride = null) {
   const prev = pageSegmentStorage.getStore();
   const store =
-    storeOverride || prev || { active: true, idCount: 0, holeCount: 0 };
+    storeOverride ||
+    prev || { active: true, idCount: 0, holeCount: 0, pprHoleCount: 0 };
   return layoutSegmentStorage.run(null, () =>
     pageSegmentStorage.run(store, callback)
   );
@@ -288,7 +289,8 @@ export function isInsidePageSegment() {
 export function runInLayoutSegment(callback, storeOverride = null) {
   const prev = layoutSegmentStorage.getStore();
   const store =
-    storeOverride || prev || { active: true, idCount: 0, holeCount: 0 };
+    storeOverride ||
+    prev || { active: true, idCount: 0, holeCount: 0, pprHoleCount: 0 };
   return pageSegmentStorage.run(null, () =>
     layoutSegmentStorage.run(store, callback)
   );
@@ -313,6 +315,7 @@ export function isInsideLayoutSegment() {
 export function runWithPprContext(options, callback) {
   const sharedCounter = { nextHoleIndex: 0 };
   const sharedHoles = new Map();
+  const sharedAllocatedHoles = [];
   const store = {
     isPpr: Boolean(options?.isPpr),
     suspenseDepth: 0,
@@ -320,6 +323,7 @@ export function runWithPprContext(options, callback) {
     holeStack: [],
     holes: sharedHoles,
     counter: sharedCounter,
+    allocatedHoles: sharedAllocatedHoles,
     get nextHoleIndex() {
       return sharedCounter.nextHoleIndex;
     },
@@ -352,10 +356,89 @@ export function isInsideOuterSuspenseOutsideSlot() {
   );
 }
 
+export function allocateScopedPprHoleId(options = {}) {
+  const store = options.store !== undefined ? options.store : getPprStore();
+  const trackInPprStore = options.trackInPprStore !== false && Boolean(store);
+  const layoutStore = getActiveLayoutSegmentStore();
+  const pageStore = getActivePageSegmentStore();
+  let holeId;
+  let segStore = null;
+  let prevCount = 0;
+
+  if (layoutStore && layoutStore.active && !isInsidePageSegment()) {
+    prevCount = layoutStore.pprHoleCount || 0;
+    layoutStore.pprHoleCount = prevCount + 1;
+    const scope = String(layoutStore.scopePrefix || "root").replace(
+      /[^a-zA-Z0-9_-]/g,
+      "_"
+    );
+    holeId = `ppr-hole-l-${scope}-${layoutStore.pprHoleCount}`;
+    segStore = layoutStore;
+  } else if (pageStore && pageStore.active) {
+    prevCount = pageStore.pprHoleCount || 0;
+    pageStore.pprHoleCount = prevCount + 1;
+    holeId = `ppr-hole-p-${pageStore.pprHoleCount}`;
+    segStore = pageStore;
+  } else if (
+    options.fallbackCounter &&
+    typeof options.fallbackCounter === "object"
+  ) {
+    prevCount = options.fallbackCounter.value || 0;
+    options.fallbackCounter.value = prevCount + 1;
+    holeId = `ppr-hole-p-${options.fallbackCounter.value}`;
+  } else if (store) {
+    prevCount = store.counter
+      ? store.counter.nextHoleIndex
+      : store.nextHoleIndex || 0;
+    if (store.counter) {
+      store.counter.nextHoleIndex = prevCount + 1;
+    } else {
+      store.nextHoleIndex = prevCount + 1;
+    }
+    holeId = `ppr-hole-p-${prevCount + 1}`;
+  } else {
+    holeId = "ppr-hole-p-1";
+  }
+
+  if (trackInPprStore) {
+    if (Array.isArray(store.allocatedHoles)) {
+      store.allocatedHoles.push({ holeId, segStore, prevCount });
+    }
+    if (segStore !== null) {
+      if (store.counter) {
+        store.counter.nextHoleIndex++;
+      } else {
+        store.nextHoleIndex = (store.nextHoleIndex || 0) + 1;
+      }
+    }
+  }
+
+  return holeId;
+}
+
 export function rollbackPprHolesAfter(countBefore) {
   const store = getPprStore();
   if (!store) return;
   const target = Number(countBefore) || 0;
+  if (Array.isArray(store.allocatedHoles)) {
+    while (store.allocatedHoles.length > target) {
+      const entry = store.allocatedHoles.pop();
+      if (entry) {
+        if (store.holes && entry.holeId) {
+          store.holes.delete(entry.holeId);
+        }
+        if (entry.segStore) {
+          entry.segStore.pprHoleCount = entry.prevCount;
+        }
+      }
+    }
+    if (store.counter) {
+      store.counter.nextHoleIndex = target;
+    } else {
+      store.nextHoleIndex = target;
+    }
+    return;
+  }
   const current = store.counter
     ? store.counter.nextHoleIndex
     : store.nextHoleIndex || 0;
@@ -380,6 +463,9 @@ export function resetPprHoles(startIndex = 0) {
     } else {
       store.nextHoleIndex = startVal;
     }
+    if (Array.isArray(store.allocatedHoles)) {
+      store.allocatedHoles.length = 0;
+    }
     if (store.holes && typeof store.holes.clear === "function") {
       store.holes.clear();
     }
@@ -389,11 +475,22 @@ export function resetPprHoles(startIndex = 0) {
       store.holeStack.length = 0;
     }
   }
+  const layoutStore = getActiveLayoutSegmentStore();
+  if (layoutStore) {
+    layoutStore.pprHoleCount = 0;
+  }
+  const pageStore = getActivePageSegmentStore();
+  if (pageStore) {
+    pageStore.pprHoleCount = 0;
+  }
 }
 
 export function getPprHoleCounter() {
   const store = getPprStore();
   if (store) {
+    if (Array.isArray(store.allocatedHoles)) {
+      return store.allocatedHoles.length;
+    }
     return store.counter ? store.counter.nextHoleIndex : store.nextHoleIndex || 0;
   }
   return 0;
@@ -428,13 +525,7 @@ export function runInSuspense(callback, explicitHoleId = null) {
   }
   let holeId = explicitHoleId;
   if (!holeId) {
-    if (store.counter) {
-      store.counter.nextHoleIndex++;
-      holeId = `ppr-hole-${store.counter.nextHoleIndex}`;
-    } else {
-      store.nextHoleIndex++;
-      holeId = `ppr-hole-${store.nextHoleIndex}`;
-    }
+    holeId = allocateScopedPprHoleId({ store });
   }
   const nextStack = Array.isArray(store.holeStack)
     ? [...store.holeStack, holeId]
@@ -497,13 +588,7 @@ export function enterSuspense(holeId = null) {
   if (store) {
     store.suspenseDepth++;
     if (!holeId) {
-      if (store.counter) {
-        store.counter.nextHoleIndex++;
-        holeId = `ppr-hole-${store.counter.nextHoleIndex}`;
-      } else {
-        store.nextHoleIndex++;
-        holeId = `ppr-hole-${store.nextHoleIndex}`;
-      }
+      holeId = allocateScopedPprHoleId({ store });
     }
     if (Array.isArray(store.holeStack)) {
       store.holeStack.push(holeId);
@@ -602,6 +687,7 @@ export default {
   isPprBuildActive,
   isInsideSuspense,
   isInsideOuterSuspenseOutsideSlot,
+  allocateScopedPprHoleId,
   rollbackPprHolesAfter,
   resetPprHoles,
   getPprHoleCounter,
