@@ -5,6 +5,24 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [10.2.1] - 2026-12-16
+
+### Fixed
+
+- **Eliminated PPR hole misalignment, dropped holes, and `@slot` bailouts in layouts with post-`{children}` `<Suspense>` boundaries (`dinou/core/ppr-context.js`, `render-jsx-to-client-jsx.js`, `ppr-runtime.js`, `layout-composition.js`, `get-jsx.js`, `build-static-pages.js`)**:
+  - Replaced flat global PPR hole indices (`ppr-hole-1..N`) with segment-scoped IDs (`ppr-hole-l-<scope>-<n>` for layout segments and `ppr-hole-p-<n>` for page segments) via `allocateScopedPprHoleId()`, tracking per-segment `pprHoleCount` and LIFO `allocatedHoles` rollbacks in `ppr-context.js`, while retaining automatic fallback to legacy flat `ppr-hole-\d+` IDs when resuming pre-existing cached artifacts in `ppr-runtime.js`.
+  - Fixed off-by-N hole shifting, dropped holes, and cross-slot clobbering whenever a `ppr = true` layout renders `<Suspense>` boundaries after `{children}` (such as right sidebars, parallel `@slot`s, or dynamic footers) above a `ppr = true` page, and decoupled child page hole IDs from ancestor layout `<Suspense>` counts across arbitrary nesting depths.
+  - Added `DinouSlotErrorBoundary` (`$$dinouSlotErrorBoundary = true`) in `render-jsx-to-client-jsx.js` and replaced eager `suspenseDepth === 0` `@slot` pre-probes in PPR layouts (`layout-composition.js`, `get-jsx.js`) so `@slot` error boundaries execute at the exact `<Suspense>` depth where the layout mounts `{slot}`, preventing premature `<DinouCacheSlot>` caching and false full-layout dynamic bailouts when a `@slot` reads `getContext()` cookies/headers/query inside `<Suspense>`.
+  - Preserved `suspenseDepth` when `isLayoutRootElement(jsx)` re-encounters the same layout `scopePrefix` inside `<Suspense>` (`if (isSameLayoutScope && isInsideSuspense())`), preventing parallel `@slot` roots from resetting active `<Suspense>` context mid-boundary.
+- **Kept PPR `metadata.holes` and runtime resume synchronized after layout-only revalidations (`dinou/core/handler.js`, `ppr-runtime.js`, `cache-revalidate.js`)**:
+  - Updated lazy HTML re-composition (`handler.js`) on PPR routes to recompute `updatedMeta.holes` directly from the `data-ppr-hole` markers in `recomposedHtml`, so calling `revalidateLayout()` when a layout adds or removes conditional `<Suspense>` boundaries updates `metadata.json` accurately without re-rendering cached child pages.
+  - Updated `handlePprResume()` (`ppr-runtime.js`) to derive active `holes` from `shellPrelude`'s actual `data-ppr-hole` placeholders whenever `shellPrelude` is a string (falling back to `metadata?.holes`), preventing dropped holes, stuck fallbacks, phantom templates, and React `#418` hydration mismatches.
+  - Updated `revalidatePage(..., { onlyRefreshSlots: true })` (`cache-revalidate.js`) to merge fresh scoped `leafHoles` (`ppr-hole-l-*`) with preserved page holes instead of retaining stale layout holes in `currentMeta.holes`.
+- **Persisted cold ISG static/ISR layouts above dynamic pages on first request (`dinou/core/cache-revalidate.js`, `dinou/core/handler.js`)**:
+  - Fixed a silent 0% cache hit rate on asymmetric Horizontal Segmentation routes where a static or ISR layout (`revalidate = false` or `revalidate >= 1`, without `getStaticPaths` and with `allowISG !== false`) wrapped a dynamic page (`revalidate = 0`), which previously fell into ephemeral in-memory rendering on every request without persisting cache artifacts.
+  - Added an internal `onlyIfMissing: true` mode to `revalidateLayout()` (`cache-revalidate.js`) with `:isg` in-flight stampede deduplication, immediate short-circuit when already populated, no spurious `recordClientRevalidationHint()` invalidation, and safe abort handling.
+  - Wired cold ISG layout warmup (`await revalidateLayout(entry.layoutRoutePath, { onlyIfMissing: true })`) into the asymmetric HTML SSR composition loop and both `/____rsc_layout____` composition loops (`handler.js`), persisting `layout.metadata.json`, `shell.layout.own.json`, and `layout.rsc` on the first visit while still enforcing `allowISG = false` and blocked-path checks.
+
 ## [10.2.0] - 2026-12-13
 
 ### Added
