@@ -39,7 +39,7 @@ program
   .description(
     "Full-stack React 19 framework with native RSC, progressive streaming, and dual-mode vendoring"
   )
-  .version("10.2.1")
+  .version("10.3.0")
   .option(
     "-u, --unvendorized",
     "Run with standard node_modules dependencies instead of pre-bundled vendor packages"
