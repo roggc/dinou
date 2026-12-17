@@ -96,7 +96,7 @@ const setBoundedLayoutCache = (key, value) => {
   if (layoutCache.size <= maxEntries) return;
   let activeLayoutCacheKey = null;
   if (typeof window !== "undefined") {
-    const activeLKey = getLayoutKey(window.location.pathname);
+    const activeLKey = resolveEffectiveLayoutKey(window.location.pathname);
     activeLayoutCacheKey = activeLKey
       ? isStaticExportMode()
         ? activeLKey
@@ -821,6 +821,59 @@ const normalizeCachePathname = (p) => {
   return segs.length > 0 ? "/" + segs.join("/") : "/";
 };
 
+const toAsciiHeaderPath = (p) =>
+  String(p || "/").replace(/[^\x21-\x7E]/gu, (ch) => {
+    try {
+      return encodeURIComponent(ch);
+    } catch {
+      return "";
+    }
+  });
+
+const MAX_REWRITTEN_ROUTE_ENTRIES = 50;
+// Maps normalized public browser pathname -> authoritative server layoutKey (string | null)
+const rewrittenLayoutKeys = new Map();
+// Maps normalized public browser pathname -> rewritten internal pathname (for client cache invalidation)
+const rewrittenTargetPaths = new Map();
+let notifyRewriteLayoutChange = null;
+
+const setBoundedMapEntry = (map, key, value, maxEntries = MAX_REWRITTEN_ROUTE_ENTRIES) => {
+  if (map.has(key)) {
+    map.delete(key);
+  }
+  map.set(key, value);
+  for (const existingKey of map.keys()) {
+    if (map.size <= maxEntries) break;
+    map.delete(existingKey);
+  }
+};
+
+const resolveEffectiveLayoutKey = (pathname) => {
+  const clean = normalizeCachePathname(pathname);
+  if (rewrittenLayoutKeys.has(clean)) {
+    return rewrittenLayoutKeys.get(clean);
+  }
+  return getLayoutKey(clean);
+};
+
+if (typeof window !== "undefined" && window.__DINOU_REWRITTEN__ === true) {
+  const initPublicPath = normalizeCachePathname(window.location.pathname);
+  if (window.__DINOU_REWRITTEN_LAYOUT_KEY__ !== undefined) {
+    setBoundedMapEntry(
+      rewrittenLayoutKeys,
+      initPublicPath,
+      window.__DINOU_REWRITTEN_LAYOUT_KEY__
+    );
+  }
+  if (typeof window.__DINOU_REWRITTEN_TARGET_PATH__ === "string") {
+    setBoundedMapEntry(
+      rewrittenTargetPaths,
+      initPublicPath,
+      normalizeCachePathname(window.__DINOU_REWRITTEN_TARGET_PATH__)
+    );
+  }
+}
+
 const invalidateClientRouterCache = (hint) => {
   if (!hint || typeof hint !== "object") return;
   if (hint.allPages) {
@@ -831,7 +884,13 @@ const invalidateClientRouterCache = (hint) => {
     const pageTargets = new Set(hint.pages.map(normalizeCachePathname));
     for (const k of Array.from(pageCache.keys())) {
       const kPath = normalizeCachePathname(k);
-      if (pageTargets.has(kPath)) {
+      const mappedTarget = rewrittenTargetPaths.get(kPath);
+      const isOpaqueRewritten = !mappedTarget && rewrittenLayoutKeys.has(kPath);
+      if (
+        pageTargets.has(kPath) ||
+        (mappedTarget && pageTargets.has(mappedTarget)) ||
+        isOpaqueRewritten
+      ) {
         pageCache.delete(k);
         volatilePageCacheKeys.delete(k);
         pageCacheExpiresAt.delete(k);
@@ -869,7 +928,7 @@ const clearErroredCaches = () => {
   ) {
     const curRoute = getCurrentRoute();
     pageCache.delete(curRoute);
-    const curLayoutKey = getLayoutKey(window.location.pathname);
+    const curLayoutKey = resolveEffectiveLayoutKey(window.location.pathname);
     if (curLayoutKey) {
       const curSearch = window.location.search || "";
       layoutCache.delete(curLayoutKey);
@@ -1011,8 +1070,15 @@ const getPagePayload = (route, isPrefetch = false, version = 0) => {
 
   const inlineRes = isInitialHydration && !version ? consumeInlineRscResponse("P") : null;
   if (inlineRes && typeof window !== "undefined") {
-    const initPageMode = window.__DINOU_PAGE_CACHE_MODE__;
-    const initPageReval = window.__DINOU_PAGE_REVALIDATE__;
+    const forceDynamicRewrite =
+      window.__DINOU_REWRITTEN__ === true &&
+      window.__DINOU_REWRITE_CLIENT_CACHE__ !== "preserve";
+    const initPageMode = forceDynamicRewrite
+      ? "dynamic"
+      : window.__DINOU_PAGE_CACHE_MODE__;
+    const initPageReval = forceDynamicRewrite
+      ? null
+      : window.__DINOU_PAGE_REVALIDATE__;
     window.__DINOU_PAGE_CACHE_MODE__ = null;
     window.__DINOU_PAGE_REVALIDATE__ = null;
     applyPageCachePolicy(url, initPageMode, initPageReval);
@@ -1152,6 +1218,52 @@ const getPagePayload = (route, isPrefetch = false, version = 0) => {
             }
           }
         }
+        const rawServerLayoutKey = res.headers.get("x-dinou-layout-key");
+        const isServerRewritten = res.headers.get("x-dinou-rewritten") === "1";
+        const rawRewrittenTarget = res.headers.get("x-dinou-rewritten-path");
+        const cleanUrlPath = normalizeCachePathname(url);
+        const isCurrentPublicRoute =
+          typeof window !== "undefined" &&
+          normalizeCachePathname(window.location.pathname) === cleanUrlPath;
+        if (isServerRewritten) {
+          if (typeof window !== "undefined") {
+            window.__DINOU_REWRITTEN__ = true;
+          }
+          if (rawRewrittenTarget) {
+            setBoundedMapEntry(
+              rewrittenTargetPaths,
+              cleanUrlPath,
+              normalizeCachePathname(rawRewrittenTarget)
+            );
+          }
+          if (rawServerLayoutKey !== null) {
+            const resolvedServerLayoutKey =
+              rawServerLayoutKey === "__NONE__"
+                ? null
+                : normalizeCachePathname(rawServerLayoutKey);
+            const prevKnownLayoutKey = resolveEffectiveLayoutKey(cleanUrlPath);
+            setBoundedMapEntry(rewrittenLayoutKeys, cleanUrlPath, resolvedServerLayoutKey);
+            if (
+              (!isPrefetch || isCurrentPublicRoute) &&
+              resolvedServerLayoutKey !== prevKnownLayoutKey &&
+              typeof notifyRewriteLayoutChange === "function"
+            ) {
+              notifyRewriteLayoutChange(cleanUrlPath, resolvedServerLayoutKey);
+            }
+          }
+        } else if (rewrittenLayoutKeys.has(cleanUrlPath)) {
+          const prevKnownLayoutKey = rewrittenLayoutKeys.get(cleanUrlPath);
+          rewrittenLayoutKeys.delete(cleanUrlPath);
+          rewrittenTargetPaths.delete(cleanUrlPath);
+          const fallbackLayoutKey = getLayoutKey(cleanUrlPath);
+          if (
+            (!isPrefetch || isCurrentPublicRoute) &&
+            fallbackLayoutKey !== prevKnownLayoutKey &&
+            typeof notifyRewriteLayoutChange === "function"
+          ) {
+            notifyRewriteLayoutChange(cleanUrlPath, fallbackLayoutKey);
+          }
+        }
         applyPageCachePolicy(
           url,
           res.headers.get("x-dinou-cache-mode"),
@@ -1210,7 +1322,13 @@ const getPagePayload = (route, isPrefetch = false, version = 0) => {
   return promise;
 };
 
-const getLayoutPayload = (layoutKey, searchPart = "", version = 0, isPrefetch = false) => {
+const getLayoutPayload = (
+  layoutKey,
+  searchPart = "",
+  version = 0,
+  isPrefetch = false,
+  targetPublicPath = null
+) => {
   if (!layoutKey) return null;
   const staticExport = isStaticExportMode();
   const cacheKey = staticExport ? layoutKey : `${layoutKey}${searchPart}`;
@@ -1252,8 +1370,15 @@ const getLayoutPayload = (layoutKey, searchPart = "", version = 0, isPrefetch = 
 
   const inlineRes = isInitialHydration && !version ? consumeInlineRscResponse("L") : null;
   if (inlineRes && typeof window !== "undefined") {
-    const initLayoutMode = window.__DINOU_LAYOUT_CACHE_MODE__;
-    const initLayoutReval = window.__DINOU_LAYOUT_REVALIDATE__;
+    const forceDynamicRewrite =
+      window.__DINOU_REWRITTEN__ === true &&
+      window.__DINOU_REWRITE_CLIENT_CACHE__ !== "preserve";
+    const initLayoutMode = forceDynamicRewrite
+      ? "dynamic"
+      : window.__DINOU_LAYOUT_CACHE_MODE__;
+    const initLayoutReval = forceDynamicRewrite
+      ? null
+      : window.__DINOU_LAYOUT_REVALIDATE__;
     window.__DINOU_LAYOUT_CACHE_MODE__ = null;
     window.__DINOU_LAYOUT_REVALIDATE__ = null;
     applyLayoutCachePolicy(cacheKey, initLayoutMode, initLayoutReval);
@@ -1282,11 +1407,20 @@ const getLayoutPayload = (layoutKey, searchPart = "", version = 0, isPrefetch = 
       layoutCache.delete(cacheKey);
     }
   };
+  const resolvedTargetPath =
+    typeof targetPublicPath === "string" && targetPublicPath.startsWith("/")
+      ? targetPublicPath.split("?")[0].split("#")[0] || "/"
+      : typeof window !== "undefined" && window.location
+        ? window.location.pathname || "/"
+        : null;
   const fetchLayoutOnce = () =>
     abortAwareFetch(
       layoutUrl,
       {
         cache: staticExport && !version ? "default" : "no-store",
+        ...(!staticExport && resolvedTargetPath
+          ? { headers: { "x-dinou-target-path": toAsciiHeaderPath(resolvedTargetPath) } }
+          : {}),
       },
       myLayoutNavSignal
     );
@@ -1316,7 +1450,7 @@ const getLayoutPayload = (layoutKey, searchPart = "", version = 0, isPrefetch = 
             const isCurrentLayout =
               typeof window !== "undefined" &&
               !isLayoutSuperseded() &&
-              getLayoutKey(window.location.pathname) === layoutKey;
+              resolveEffectiveLayoutKey(window.location.pathname) === layoutKey;
             untrackActiveLayoutNavEntry();
             layoutCache.delete(cacheKey);
             try {
@@ -1324,6 +1458,28 @@ const getLayoutPayload = (layoutKey, searchPart = "", version = 0, isPrefetch = 
             } catch {}
             if (isCurrentLayout && redirectUrl) {
               executeRscRedirect(redirectUrl);
+            }
+            return new Promise(() => {});
+          }
+          if (
+            res.status === 204 &&
+            res.headers.get("x-dinou-layout-key") === "__NONE__"
+          ) {
+            deleteOwnLayoutCacheEntry();
+            if (resolvedTargetPath) {
+              const cleanTarget = normalizeCachePathname(resolvedTargetPath);
+              const prevKnown = resolveEffectiveLayoutKey(cleanTarget);
+              setBoundedMapEntry(rewrittenLayoutKeys, cleanTarget, null);
+              const isCurrentTarget =
+                typeof window !== "undefined" &&
+                normalizeCachePathname(window.location.pathname) === cleanTarget;
+              if (
+                (!isPrefetch || isCurrentTarget) &&
+                prevKnown !== null &&
+                typeof notifyRewriteLayoutChange === "function"
+              ) {
+                notifyRewriteLayoutChange(cleanTarget, null);
+              }
             }
             return new Promise(() => {});
           }
@@ -1371,7 +1527,7 @@ const getLayoutPayload = (layoutKey, searchPart = "", version = 0, isPrefetch = 
             if (
               process.env.NODE_ENV !== "production" &&
               typeof window !== "undefined" &&
-              (!isPrefetch || getLayoutKey(window.location.pathname) === layoutKey)
+              (!isPrefetch || resolveEffectiveLayoutKey(window.location.pathname) === layoutKey)
             ) {
               const rawDevErr = res.headers.get("x-dinou-dev-error");
               if (rawDevErr) {
@@ -1527,7 +1683,7 @@ const fetchSlotRSC = (slotId, options = {}) => {
   return createFromFetch(
     abortAwareFetch(slotUrl, {
       headers: {
-        "x-dinou-current-path": currentPath,
+        "x-dinou-current-path": toAsciiHeaderPath(currentPath),
       },
     }).then(
       (res) =>
@@ -1757,8 +1913,29 @@ function Router() {
   const [isPending, startTransition] = useTransition();
   const [version, setVersion] = useState(0);
   const [layoutVersion, setLayoutVersion] = useState(0);
+  const [rewriteLayoutEpoch, setRewriteLayoutEpoch] = useState(0);
   const [navError, setNavError] = useState(null);
   const [navCount, setNavCount] = useState(0);
+
+  notifyRewriteLayoutChange = (changedPublicPath, nextLayoutKey) => {
+    if (typeof window === "undefined") return;
+    const currentPublicPath = normalizeCachePathname(window.location.pathname);
+    if (changedPublicPath !== currentPublicPath) return;
+    if (nextLayoutKey) {
+      const curSearch = window.location.search || "";
+      const nextLKeyCache = isStaticExportMode()
+        ? nextLayoutKey
+        : `${nextLayoutKey}${curSearch}`;
+      if (volatileLayoutCacheKeys.has(nextLKeyCache)) {
+        layoutCache.delete(nextLKeyCache);
+        volatileLayoutCacheKeys.delete(nextLKeyCache);
+        layoutCacheExpiresAt.delete(nextLKeyCache);
+      }
+    }
+    startTransition(() => {
+      setRewriteLayoutEpoch((e) => e + 1);
+    });
+  };
   const activeHistoryKeyRef = useRef(getOrInitHistoryScrollKey());
   const isRestoringScrollRef = useRef(false);
 
@@ -1853,12 +2030,12 @@ function Router() {
       volatilePageCacheKeys.delete(routeWithoutHash);
       pageCacheExpiresAt.delete(routeWithoutHash);
     }
-    const prevLayoutKey = getLayoutKey(window.location.pathname);
+    const prevLayoutKey = resolveEffectiveLayoutKey(window.location.pathname);
     const nextPathOnly = routeWithoutHash.split("?")[0] || "/";
     const nextSearchOnly = routeWithoutHash.includes("?")
       ? "?" + routeWithoutHash.split("?")[1]
       : "";
-    const nextLayoutKey = getLayoutKey(nextPathOnly);
+    const nextLayoutKey = resolveEffectiveLayoutKey(nextPathOnly);
     const nextLayoutCacheKey = nextLayoutKey
       ? isStaticExportMode()
         ? nextLayoutKey
@@ -1944,7 +2121,7 @@ function Router() {
 
     const shouldRefreshLayout = Boolean(options && options.layout);
     if (shouldRefreshLayout) {
-      const currentLayoutKey = getLayoutKey(currentPathname);
+      const currentLayoutKey = resolveEffectiveLayoutKey(currentPathname);
       if (currentLayoutKey) {
         for (const k of layoutCache.keys()) {
           if (k === currentLayoutKey || k.startsWith(currentLayoutKey + "?")) {
@@ -1975,12 +2152,20 @@ function Router() {
       const prefetchSearchPart = cleanUrl.includes("?")
         ? "?" + cleanUrl.split("?")[1]
         : "";
-      const lKey = getLayoutKey(cleanUrl);
-      const prefetchLayoutCacheKey = isStaticExportMode()
-        ? lKey
-        : `${lKey}${prefetchSearchPart}`;
-      if (lKey && !layoutCache.has(prefetchLayoutCacheKey)) {
-        getLayoutPayload(lKey, prefetchSearchPart, 0, true);
+      const cleanUrlPath = cleanUrl.split("?")[0] || "/";
+      const cleanNormPath = normalizeCachePathname(cleanUrlPath);
+      const isRewriteUnknown =
+        typeof window !== "undefined" &&
+        window.__DINOU_REWRITTEN__ === true &&
+        !rewrittenLayoutKeys.has(cleanNormPath);
+      if (!isRewriteUnknown) {
+        const lKey = resolveEffectiveLayoutKey(cleanUrlPath);
+        const prefetchLayoutCacheKey = isStaticExportMode()
+          ? lKey
+          : `${lKey}${prefetchSearchPart}`;
+        if (lKey && !layoutCache.has(prefetchLayoutCacheKey)) {
+          getLayoutPayload(lKey, prefetchSearchPart, 0, true, cleanUrlPath);
+        }
       }
       getPagePayload(cleanUrl, true);
     };
@@ -2158,6 +2343,10 @@ function Router() {
   const cleanRoutePath = route.split("?")[0].split("#")[0];
   const searchPart = route.includes("?") ? "?" + route.split("?")[1].split("#")[0] : "";
   const layoutKey = useMemo(() => {
+    const cleanNorm = normalizeCachePathname(cleanRoutePath);
+    if (rewrittenLayoutKeys.has(cleanNorm)) {
+      return rewrittenLayoutKeys.get(cleanNorm);
+    }
     if (
       typeof window !== "undefined" &&
       window.__DINOU_ACTIVE_LAYOUT__ &&
@@ -2165,8 +2354,8 @@ function Router() {
     ) {
       return window.__DINOU_ACTIVE_LAYOUT__;
     }
-    return getLayoutKey(cleanRoutePath);
-  }, [cleanRoutePath, route, layoutVersion]);
+    return resolveEffectiveLayoutKey(cleanRoutePath);
+  }, [cleanRoutePath, route, layoutVersion, rewriteLayoutEpoch]);
 
   const pagePromise = useMemo(() => {
     if (initialPageErrorRef.current && route === getCurrentRoute()) {
@@ -2189,9 +2378,9 @@ function Router() {
 
   const layoutPromise = useMemo(() => {
     return layoutKey !== null
-      ? getLayoutPayload(layoutKey, searchPart, layoutVersion)
+      ? getLayoutPayload(layoutKey, searchPart, layoutVersion, false, cleanRoutePath)
       : null;
-  }, [layoutKey, searchPart, layoutVersion]);
+  }, [layoutKey, searchPart, layoutVersion, cleanRoutePath]);
 
   const contextValue = useMemo(
     () => ({

@@ -178,7 +178,11 @@ export function usePathname() {
       const ctx = (storage && typeof storage.getStore === "function" ? storage.getStore() : null)
         || globalThis[Symbol.for("dinou.request.context.current")];
       if (ctx && ctx.req) {
-        return normalizePath(ctx.req.path);
+        const serverPath =
+          ctx._isStaticHtmlRender || ctx._isPprRuntimeResume
+            ? ctx.req.path
+            : ctx.req.publicPath || ctx.req.path;
+        return normalizePath(serverPath);
       }
     } catch (e) {
       console.log("error getContext usePathname", e);
@@ -187,6 +191,25 @@ export function usePathname() {
 
   // 🔵 2. CLIENT LOGIC
   const context = useContext(RouterContext);
+  const isReactHydrating = useSyncExternalStore(
+    emptySubscribe,
+    () => false,
+    () => true
+  );
+  if (
+    isReactHydrating &&
+    typeof window !== "undefined" &&
+    window.__DINOU_REWRITTEN__ &&
+    typeof window.__DINOU_REWRITTEN_TARGET_PATH__ === "string" &&
+    Boolean(
+      window.__DINOU_USE_STATIC__ ||
+        window.__DINOU_PPR_RESUME__ ||
+        window.__DINOU_STATIC_EXPORT__ ||
+        (window.__DINOU_PPR__ && window.__DINOU_BUILD_ID__)
+    )
+  ) {
+    return normalizePath(window.__DINOU_REWRITTEN_TARGET_PATH__);
+  }
 
   // ⚠️ CRITICAL CHANGE: Now we extract .url from the object
   // We support both cases just in case (old string or new object)

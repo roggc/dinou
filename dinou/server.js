@@ -1,7 +1,8 @@
 import { getContext } from "./core/request-context.js";
 import { noDynamic } from "./core/no-dynamic.js";
+import { getEffectiveHost } from "./core/rewrite.js";
 
-export { getContext, noDynamic };
+export { getContext, noDynamic, getEffectiveHost };
 
 const REVALIDATION_API_SYMBOL = Symbol.for("dinou.revalidation.api");
 
