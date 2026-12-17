@@ -5,6 +5,23 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [10.3.0] - 2026-12-17
+
+### Added
+
+- **Native server-side request URL rewriting (`context.rewrite()`) and `getEffectiveHost()` across Node.js, Cloudflare Workers, Deno, Bun, and Netlify (Esbuild, Rollup & Webpack)**:
+  - Added `context.rewrite(target, options?)` inside `plugin.onRequest(request, context)` to transparently render any internal Dinou route while preserving the public URL in the browser (ideal for multi-tenant subdomains/custom domains, cookie/header A/B routing, i18n locale prefixes, and vanity URLs).
+  - Supports plugin chaining vs. short-circuiting (`context.rewrite(target)` continues to downstream plugins such as RBAC/CSP/logging with the rewritten `context.req.path`; `return context.rewrite(target)` stops subsequent `onRequest` plugins immediately), query string policies (`query: "merge" | "replace" | "preserve"`), document HTTP `status` overrides (e.g. `404`/`410`), `varyOnHost` (default `true`), and `clientCache` volatility (`"dynamic"` default vs. `"preserve"`).
+  - Exported `getEffectiveHost(request, context, options?)` from `dinou/config` and `dinou/server` for normalized hostname resolution that strictly ignores `X-Forwarded-Host` unless `security.trustProxy: true` (or `DINOU_TRUST_PROXY=true`) is explicitly enabled.
+  - Added read-only request metadata (`context.req.publicPath`, `context.req.rewritten`, `context.req.isInternalEndpoint`), `OnRequestContext`, `RewriteOptions`, `DinouRewriteResult`, `EffectiveHostOptions`, and `security.exposeRewrittenPathHeader` to TypeScript definitions (`dinou/index.d.ts`, `dinou/server.d.ts`).
+  - **Full 3D Cube Cache & Segmented SPA Router integration**:
+    - A single logical-path rewrite rule automatically covers Document SSR/SSG/ISR/PPR HTML, `/____rsc_page____/*`, `/____rsc_layout____/*` (including `no_layout` targets via null-body `204` + `__NONE__`), `/____rsc_slot____/*`, and Server Functions.
+    - Keeps `.dinou/dist2` SSG/ISR/PPR artifacts 100% pure and isolated by internal target path (zero cross-tenant poisoning even under concurrent stampedes), streams rewrite bootstrap globals at HTTP response exit right before CSP `nonce` stamping, and bypasses shared HTML `ETag`/`304` on rewritten documents.
+    - Reconciles rewritten layouts atomically across `<Link>` soft navigation (including in-flight hover prefetch promotion), cross-layout transitions without root `"/"` collisions, `popstate`, and `router.refresh()`.
+    - Made `usePathname()` hydration-safe on rewritten static/PPR and dynamic routes (zero React `#418` mismatches), and kept Server Function relative `revalidatePath("./")` / `revalidatePage("./")` / `revalidateLayout("./")` targeting internal storage + evicting public client cache while keeping relative `redirect("./...")` on the public browser URL.
+  - **Built-in security & Unicode wire-header safety**:
+    - Enforces same-app internal paths only (rejecting external origins, protocol-relative URLs, backslashes, `.`/`..` traversal, control characters, malformed percent-encoding, reserved internal prefixes `/____rsc_*`, `/____server_function____`, `/__dinou_*`, `/.dinou`, `/__dinou_dist2`), caps rewrite chains at `MAX_REWRITES = 4`, blocks invocation outside `onRequest` (Server Components and Server Functions), automatically appends `Vary: Host`, rejects forged `X-Dinou-Target-Path` layout requests with `403 Forbidden`, and ASCII percent-encodes Unicode/CJK/emoji path headers (`X-Dinou-Layout-Key`, `X-Dinou-Rewritten-Path`, `x-dinou-target-path`, `x-dinou-current-path`).
+
 ## [10.2.1] - 2026-12-16
 
 ### Fixed
