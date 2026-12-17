@@ -488,36 +488,49 @@ function stripVirtualLayoutSegments(key) {
     .join("/");
 }
 
-function normalizeRevalidatePath(reqPath) {
+async function normalizeRevalidatePath(reqPath) {
   let targetPath = reqPath;
 
   if (targetPath && !targetPath.startsWith("/") && !targetPath.includes("://")) {
     const ctx = getContext();
     let currentPathname = "/";
     if (ctx && ctx.req) {
-      const rawReqHeaders = unwrapBailoutProxy(ctx.req.headers);
-      const readHeader = (name) => {
-        if (!rawReqHeaders) return undefined;
-        if (typeof rawReqHeaders.get === "function") {
-          return rawReqHeaders.get(name) ?? undefined;
-        }
-        return rawReqHeaders[name];
-      };
-      const headerPath =
-        readHeader("x-dinou-current-path") ||
-        readHeader("X-Dinou-Current-Path");
-      const referer = readHeader("referer") || readHeader("Referer");
-      if (headerPath) {
-        currentPathname = String(headerPath).split("?")[0].split("#")[0] || "/";
-      } else if (referer) {
-        try {
-          currentPathname = new URL(referer).pathname;
-        } catch (e) {}
+      if (typeof ctx._resolvedPath === "string" && ctx._resolvedPath.startsWith("/")) {
+        currentPathname = ctx._resolvedPath.split("?")[0].split("#")[0] || "/";
       } else {
-        const reqPathCandidate = ctx.req.path || "/";
-        currentPathname = reqPathCandidate.includes("____server_function____")
-          ? "/"
-          : reqPathCandidate;
+        const rawReqHeaders = unwrapBailoutProxy(ctx.req.headers);
+        const readHeader = (name) => {
+          if (!rawReqHeaders) return undefined;
+          if (typeof rawReqHeaders.get === "function") {
+            return rawReqHeaders.get(name) ?? undefined;
+          }
+          return rawReqHeaders[name];
+        };
+        const headerPath =
+          readHeader("x-dinou-current-path") ||
+          readHeader("X-Dinou-Current-Path");
+        const referer = readHeader("referer") || readHeader("Referer");
+        if (headerPath) {
+          currentPathname = String(headerPath).split("?")[0].split("#")[0] || "/";
+        } else if (referer) {
+          try {
+            currentPathname = new URL(referer).pathname;
+          } catch (e) {}
+        } else {
+          const reqPathCandidate = ctx.req.path || "/";
+          currentPathname = reqPathCandidate.includes("____server_function____")
+            ? "/"
+            : reqPathCandidate;
+        }
+        if (typeof ctx._resolveRewrittenPath === "function") {
+          try {
+            const resolved = await ctx._resolveRewrittenPath(currentPathname);
+            if (typeof resolved === "string" && resolved.startsWith("/")) {
+              ctx._resolvedPath = resolved;
+              currentPathname = resolved.split("?")[0].split("#")[0] || "/";
+            }
+          } catch (e) {}
+        }
       }
     }
     targetPath = resolveRelativeUrl(targetPath, currentPathname);
@@ -548,7 +561,7 @@ function normalizeRevalidatePath(reqPath) {
 }
 
 async function revalidatePage(reqPath, internalOptions = {}) {
-  const cleanPath = normalizeRevalidatePath(reqPath);
+  const cleanPath = await normalizeRevalidatePath(reqPath);
   const onlyRefreshSlots = Boolean(internalOptions?.onlyRefreshSlots);
   const onlyIfExpired = Boolean(internalOptions?.onlyIfExpired);
   const forceNewPass = Boolean(internalOptions?.forceNewPass);
@@ -1583,7 +1596,7 @@ async function revalidatePath(reqPath, options) {
       `⚠️ [Dinou] The second parameter (options) in revalidatePath("${reqPath}", ...) is deprecated and ignored since v9.0.3. Zero hydration mismatch is now guaranteed automatically via lazy index.html re-composition.`
     );
   }
-  const cleanPath = normalizeRevalidatePath(reqPath);
+  const cleanPath = await normalizeRevalidatePath(reqPath);
   const storage = getStorageAdapter();
   const cleanPathKey = cleanPath.replace(/^\/+/, "").replace(/\/+$/, "");
   const reqSegments = cleanPath.split("/").filter(Boolean);
@@ -1675,7 +1688,7 @@ async function revalidatePath(reqPath, options) {
 }
 
 async function revalidateLayout(reqPath, internalOptions = {}) {
-  const targetPath = normalizeRevalidatePath(reqPath);
+  const targetPath = await normalizeRevalidatePath(reqPath);
   const onlyRefreshSlots = Boolean(internalOptions?.onlyRefreshSlots);
   const onlyIfExpired = Boolean(internalOptions?.onlyIfExpired);
   const onlyIfMissing = Boolean(internalOptions?.onlyIfMissing);

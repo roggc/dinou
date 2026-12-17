@@ -63,6 +63,10 @@ export type {
   StaticPathsResult,
   DinouEnv,
   RequestContextStore,
+  OnRequestContext,
+  RewriteOptions,
+  DinouRewriteResult,
+  EffectiveHostOptions,
   ResponseProxy,
   CookieOptions,
   Query,
@@ -293,3 +297,8 @@ export class RedisStorage extends StorageAdapter {
 
 export function getStorageAdapter(): StorageAdapter;
 export function setStorageAdapter(adapter: StorageAdapter): void;
+export declare function getEffectiveHost(
+  request: Request | null | undefined,
+  context?: RequestContextStore,
+  options?: import("./index.js").EffectiveHostOptions
+): string;

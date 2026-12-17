@@ -87,6 +87,49 @@ export interface DinouEnv extends Record<string, any> {}
 /**
  * The complete context object stored in AsyncLocalStorage.
  */
+export interface RewriteOptions {
+  /**
+   * How to handle query string parameters when `target` contains a `?query`.
+   * - `"merge"` (default): incoming query params are preserved; params in `target` override colliding keys.
+   * - `"replace"`: `target`'s query string replaces the incoming query string completely.
+   * - `"preserve"`: ignore query params in `target` and keep only the incoming query string.
+   */
+  query?: "merge" | "replace" | "preserve";
+
+  /**
+   * Legacy shorthand for `query: "replace"` when set to `false`.
+   */
+  preserveQuery?: boolean;
+
+  /**
+   * Optional HTTP status code override for the final rendered document response
+   * (e.g. `200`, `404`, `410`). Ignored on internal `/____rsc_*` wire fetches.
+   */
+  status?: number;
+
+  /**
+   * Controls whether Dinou automatically adds `Host` (and `X-Forwarded-Host` when
+   * `security.trustProxy` is true) to the HTTP `Vary` response header.
+   * @default true
+   */
+  varyOnHost?: boolean;
+
+  /**
+   * Controls client router cache volatility for rewritten routes.
+   * - `"dynamic"` (default): forces volatile client caching (`X-Dinou-Cache-Mode: dynamic`) so
+   *   `<Link prefetch>` and subsequent navigations always re-evaluate `onRequest` (ideal for A/B cookies).
+   * - `"preserve"`: preserves the target route segment's own `revalidate` policy on the client.
+   * @default "dynamic"
+   */
+  clientCache?: "dynamic" | "preserve";
+}
+
+export interface DinouRewriteResult {
+  readonly $$dinouRewrite: true;
+  readonly target: string;
+  readonly options?: RewriteOptions;
+}
+
 export interface RequestContextStore {
   /**
    * Serialized request data transferred from the main process.
@@ -95,12 +138,18 @@ export interface RequestContextStore {
     query: Query;
     cookies: Cookies;
     headers: Headers;
-    /** Normalized logical route pathname (e.g. `"/dashboard"` even on internal `/____rsc_*` SPA fetches). */
+    /** Normalized logical route pathname (updated immediately after `context.rewrite()`). */
     path: string;
+    /** Original browser-facing logical route pathname before any rewrite (matches `window.location.pathname`). */
+    publicPath: string;
     /** Raw wire HTTP URL pathname before RSC prefix normalization (e.g. `"/____rsc_page____/dashboard"`). */
     rawPath?: string;
+    /** Whether one or more `onRequest` plugins rewrote this request. */
+    rewritten: boolean;
     /** Whether the current HTTP request is an internal React Server Components wire fetch (`/____rsc_*`). */
     isRscRequest?: boolean;
+    /** Whether the current request targets an internal framework endpoint (`/____server_function____`, `/____rsc_slot____/*`). */
+    isInternalEndpoint?: boolean;
     method: "GET" | "POST" | string;
     env: DinouEnv;
     ctx?: any;
@@ -136,9 +185,28 @@ export interface RequestContextStore {
   cspNonce?: string;
 
   /**
+   * Internally rewrites the current request to another Dinou route pathname
+   * (e.g. `context.rewrite("/_tenant/acme")` or `context.rewrite("/internal/shop/beta?tier=pro")`)
+   * without changing the browser URL.
+   *
+   * - Valid only inside `plugin.onRequest()`.
+   * - Call without `return` so downstream plugins (RBAC, CSP nonce, logging) execute on the rewritten path;
+   *   `return context.rewrite(...)` to immediately stop further `onRequest` plugins.
+   */
+  rewrite?(target: string, options?: RewriteOptions): DinouRewriteResult;
+
+  /**
    * Any custom properties attached to context by plugins (e.g., context.user, context.auth).
    */
   [key: string]: any;
+}
+
+/**
+ * Request context passed into `plugin.onRequest(request, context)`.
+ * Guarantees `context.rewrite(target, options?)` is always defined during the middleware phase.
+ */
+export interface OnRequestContext extends RequestContextStore {
+  rewrite(target: string, options?: RewriteOptions): DinouRewriteResult;
 }
 
 // ====================================================================
@@ -183,8 +251,12 @@ export interface DinouPlugin {
    */
   onRequest?(
     request: Request,
-    context: RequestContextStore
-  ): Promise<Response | void> | Response | void;
+    context: OnRequestContext
+  ):
+    | Promise<Response | DinouRewriteResult | void>
+    | Response
+    | DinouRewriteResult
+    | void;
 
   /**
    * Legacy context hook for backwards compatibility.
@@ -214,6 +286,13 @@ export interface DinouSecurityConfig {
    * @default 1048576 (1 MB) for JSON, 10485760 (10 MB) for multipart/form-data
    */
   maxServerFunctionBodyBytes?: number;
+
+  /**
+   * Controls whether rewritten responses emit `X-Dinou-Rewritten-Path` / `window.__DINOU_REWRITTEN_TARGET_PATH__`.
+   * Set to `false` if internal rewritten route folder names should never be exposed to browsers.
+   * @default true
+   */
+  exposeRewrittenPathHeader?: boolean;
 }
 
 export interface DinouConfig {
@@ -450,6 +529,24 @@ export type LayoutFunctions<
  * Type-safe configuration helper for dinou.config.ts / dinou.config.js / dinou.config.mjs.
  */
 export declare function defineConfig(config: DinouConfig): DinouConfig;
+
+export interface EffectiveHostOptions {
+  /** Include `:port` in the returned host string (default: `false`, returns lowercase hostname only). */
+  includePort?: boolean;
+  /** Optional explicit DinouConfig to read `security.trustProxy` from. */
+  config?: DinouConfig;
+}
+
+/**
+ * Resolves the effective lowercase hostname (or `host:port` when `includePort: true`) for
+ * the current request, trusting `X-Forwarded-Host` ONLY when `security.trustProxy` (or
+ * `DINOU_TRUST_PROXY=true`) is explicitly enabled.
+ */
+export declare function getEffectiveHost(
+  request: Request | null | undefined,
+  context?: RequestContextStore,
+  options?: EffectiveHostOptions
+): string;
 
 // ====================================================================
 // MAIN EXPORTED FUNCTIONS (SERVER SIDE)

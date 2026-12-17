@@ -58,6 +58,12 @@ import {
   applyCspNonceToHtmlResponse,
 } from "./csp-nonce.js";
 import {
+  MAX_REWRITES,
+  validateRewriteTarget,
+  mergeRewriteQuery,
+  applyRewriteToResponse,
+} from "./rewrite.js";
+import {
   safeJsonForInlineScript,
   formatRscPushScript,
   formatRscDoneScript,
@@ -1689,8 +1695,11 @@ function createRequestContext(simReq, resBridge, platformContext = {}, dynamicSt
       headers: headersProxy,
       query: queryProxy,
       path: simReq.path,
+      publicPath: simReq.publicPath || simReq.path,
       rawPath: simReq.rawPath || simReq.path,
+      rewritten: Boolean(simReq.rewritten),
       isRscRequest: isRscSimReq,
+      isInternalEndpoint: Boolean(simReq.isInternalEndpoint),
       method: simReq.method,
       env: unifiedEnv,
       ctx: platformContext.ctx || null,
@@ -1742,8 +1751,11 @@ function createServerFunctionContext(simReq, resBridge, platformContext = {}) {
       headers: { ...simReq.headers },
       query: { ...simReq.query },
       path: simReq.path,
+      publicPath: simReq.publicPath || simReq.path,
       rawPath: simReq.rawPath || simReq.path,
+      rewritten: Boolean(simReq.rewritten),
       isRscRequest: false,
+      isInternalEndpoint: true,
       method: simReq.method,
       env: unifiedEnv,
       ctx: platformContext.ctx || null,
@@ -1751,7 +1763,8 @@ function createServerFunctionContext(simReq, resBridge, platformContext = {}) {
     res: {
       redirect: (urlOrStatus, url) => {
         const rawUrl = url || urlOrStatus;
-        const currentPath = simReq.headers["x-dinou-current-path"];
+        const currentPath =
+          simReq._publicPath || simReq.headers["x-dinou-current-path"];
         const referer = simReq.headers["referer"];
         let refererPath = "/";
         if (currentPath) {
@@ -1825,6 +1838,18 @@ function resolveInternalRedirectTarget(rawUrl, currentPath) {
 function normalizeLogicalRequestPathname(pathname, headersObj = {}) {
   if (typeof pathname !== "string" || !pathname) {
     return "/";
+  }
+  if (
+    /^\/____rsc_layout(?:_(?:old_static|old|static))?____(?:\/|$)/.test(pathname)
+  ) {
+    const targetPath = headersObj["x-dinou-target-path"];
+    if (
+      typeof targetPath === "string" &&
+      targetPath.startsWith("/") &&
+      !targetPath.startsWith("//")
+    ) {
+      return targetPath.split("?")[0].split("#")[0] || "/";
+    }
   }
   if (
     /^\/____rsc_(?:page|layout|payload)(?:_(?:old_static|old|static))?____(?:\/|$)/.test(
@@ -1988,6 +2013,7 @@ function applyHtmlEtagAndConditionalResponse({
     cfg?.htmlEtag !== false &&
     effectiveStatus === 200 &&
     !hasPerRequestNonce &&
+    !rootContext?._isRewritten &&
     !userForbidsStore &&
     bridge.cookies.length === 0 &&
     !bridge.headers.has("Set-Cookie") &&
@@ -2352,18 +2378,31 @@ async function resolveAndLoadServerFunction(id) {
  * @returns {Promise<Response>}
  */
 async function handleRequest(request, platformContext = {}) {
-  const cspNonceHolder = { rootContext: null };
+  const cspNonceHolder = {
+    rootContext: null,
+    rewriteMeta: null,
+    isRscWireRequest: false,
+    isRscPageRequest: false,
+    trustProxy: false,
+    exposeRewrittenPath: true,
+  };
   const response = await handleRequestInner(request, platformContext, cspNonceHolder);
   const finalized = finalizeHeadResponse(request, response);
   if (platformContext?.isSSG) {
     return finalized;
   }
+  const withRewrite = applyRewriteToResponse(finalized, cspNonceHolder.rewriteMeta, {
+    isRscWireRequest: cspNonceHolder.isRscWireRequest,
+    isRscPageRequest: cspNonceHolder.isRscPageRequest,
+    trustProxy: cspNonceHolder.trustProxy,
+    exposeRewrittenPath: cspNonceHolder.exposeRewrittenPath,
+  });
   const effectiveNonce = resolveCspNonce({
     request,
     rootContext: cspNonceHolder.rootContext,
-    response: finalized,
+    response: withRewrite,
   });
-  return applyCspNonceToHtmlResponse(finalized, effectiveNonce);
+  return applyCspNonceToHtmlResponse(withRewrite, effectiveNonce);
 }
 
 async function handleRequestInner(request, platformContext = {}, cspNonceHolder = null) {
@@ -2383,7 +2422,8 @@ async function handleRequestInner(request, platformContext = {}, cspNonceHolder 
     }
   }
   const url = new URL(request.url);
-  const pathname = url.pathname;
+  const originalUrlPathname = url.pathname;
+  let pathname = originalUrlPathname;
 
   // 1. Anti-Bot Shield & Reserved Internal Namespace Guard
   if (
@@ -2438,12 +2478,30 @@ async function handleRequestInner(request, platformContext = {}, cspNonceHolder 
 
   const isRscWireRequest =
     pathname.includes("____rsc_") && !pathname.includes("____server_function____");
+  const isServerFunctionRequest =
+    originalUrlPathname === "/____server_function____" && request.method === "POST";
+  const isSlotWireRequest = /^\/____rsc_slot____(?:\/|$)/.test(originalUrlPathname);
+  const isRscLayoutWireRequest =
+    /^\/____rsc_layout(?:_(?:old_static|old|static))?____(?:\/|$)/.test(
+      originalUrlPathname
+    );
+  const isRscPageOrPayloadWireRequest =
+    /^\/____rsc_(?:page|payload)(?:_(?:old_static|old|static))?____(?:\/|$)/.test(
+      originalUrlPathname
+    );
+  const isRscErrorWireRequest = /^\/____rsc_payload_error____(?:\/|$)/.test(
+    originalUrlPathname
+  );
+  const isInternalEndpoint = isServerFunctionRequest || isSlotWireRequest;
   const logicalPathname = normalizeLogicalRequestPathname(pathname, headersObj);
 
   const simReq = {
     path: logicalPathname,
+    publicPath: logicalPathname,
     rawPath: pathname,
+    rewritten: false,
     isRscRequest: isRscWireRequest,
+    isInternalEndpoint,
     url: logicalPathname + url.search,
     query: queryObj,
     headers: headersObj,
@@ -2452,37 +2510,226 @@ async function handleRequestInner(request, platformContext = {}, cspNonceHolder 
   };
 
   const cfg = await getDinouConfig();
+  const trustProxy = Boolean(
+    cfg?.security?.trustProxy === true ||
+      cfg?.trustProxy === true ||
+      process.env.DINOU_TRUST_PROXY === "true"
+  );
+  const exposeRewrittenPath = cfg?.security?.exposeRewrittenPathHeader !== false;
   const bridge = new WebResponseBridge(platformContext);
   const rootContext = createRequestContext(simReq, bridge, platformContext);
   if (cspNonceHolder) {
     cspNonceHolder.rootContext = rootContext;
+    cspNonceHolder.isRscWireRequest = isRscWireRequest;
+    cspNonceHolder.isRscPageRequest = isRscPageOrPayloadWireRequest;
+    cspNonceHolder.trustProxy = trustProxy;
+    cspNonceHolder.exposeRewrittenPath = exposeRewrittenPath;
   }
+
+  let rewriteState = null;
+  let rewriteCount = 0;
+  let rewrittenSlotCurrentPath = null;
+  rootContext._allowRewrite = true;
+  rootContext.rewrite = (rawTarget, options = {}) => {
+    if (!rootContext._allowRewrite) {
+      throw new Error(
+        "[Dinou] context.rewrite() can only be called synchronously or asynchronously inside plugin.onRequest()."
+      );
+    }
+    if (isServerFunctionRequest) {
+      throw new Error(
+        "[Dinou] context.rewrite() cannot be called directly on POST /____server_function____ requests."
+      );
+    }
+    rewriteCount += 1;
+    if (rewriteCount > MAX_REWRITES) {
+      throw new Error(
+        `[Dinou] Exceeded maximum rewrite depth (${MAX_REWRITES}). Check for rewrite loops in onRequest plugins.`
+      );
+    }
+    const validated = validateRewriteTarget(rawTarget);
+    if (!validated.ok) {
+      throw new Error(`[Dinou] Invalid rewrite target: ${validated.reason}`);
+    }
+    if (isBotScannerRequest(validated.pathname)) {
+      throw new Error("[Dinou] Invalid rewrite target: blocked path.");
+    }
+
+    const queryPolicy =
+      options && typeof options.query === "string"
+        ? options.query
+        : options && options.preserveQuery === false
+          ? "replace"
+          : "merge";
+    const mergedSearch = mergeRewriteQuery(
+      queryObj,
+      validated.searchParams,
+      queryPolicy
+    );
+
+    simReq.path = validated.pathname;
+    simReq.publicPath = logicalPathname;
+    simReq.url = validated.pathname + mergedSearch;
+    simReq.rewritten = true;
+    rootContext.req.path = validated.pathname;
+    rootContext.req.publicPath = logicalPathname;
+    rootContext.req.rewritten = true;
+    rootContext._isRewritten = true;
+    rootContext._publicPath = logicalPathname;
+    rootContext._resolvedPath = validated.pathname;
+    rootContext._rewriteTarget = validated.pathname;
+
+    rewriteState = {
+      isRewritten: true,
+      publicPath: logicalPathname,
+      targetPath: validated.pathname,
+      status:
+        options && typeof options.status === "number" ? options.status : undefined,
+      varyOnHost: options?.varyOnHost !== false,
+      clientCache:
+        options?.clientCache === "preserve" ? "preserve" : "dynamic",
+    };
+
+    return {
+      $$dinouRewrite: true,
+      target: validated.pathname,
+      options,
+    };
+  };
 
   return await requestStorage.run(rootContext, async () => {
   // 4. Plugin onRequest Hook (Universal Middlewares & Webhooks; skipped during build-time SSG)
   if (!platformContext?.isSSG && cfg.plugins && Array.isArray(cfg.plugins)) {
-    for (const plugin of cfg.plugins) {
-      if (typeof plugin.onRequest === "function") {
-        try {
-          const result = await requestStorage.run(rootContext, () =>
-            plugin.onRequest(request, rootContext)
-          );
-          if (bridge._resolved || bridge.headersSent) {
-            return bridge.toResponse();
-          }
-          if (result instanceof Response) {
-            return finalizePluginResponse(
-              result,
-              bridge,
-              request,
-              isRscWireRequest
+    try {
+      for (const plugin of cfg.plugins) {
+        if (typeof plugin.onRequest === "function") {
+          try {
+            const result = await requestStorage.run(rootContext, () =>
+              plugin.onRequest(request, rootContext)
             );
+            if (bridge._resolved || bridge.headersSent) {
+              return bridge.toResponse();
+            }
+            if (result instanceof Response) {
+              return finalizePluginResponse(
+                result,
+                bridge,
+                request,
+                isRscWireRequest
+              );
+            }
+            if (result && typeof result === "object" && result.$$dinouRewrite === true) {
+              break;
+            }
+          } catch (pluginErr) {
+            console.error(`[Dinou Plugin Error: "${plugin.name || "unnamed"}"]:`, pluginErr);
+            return new Response("Internal Server Error", { status: 500 });
           }
-        } catch (pluginErr) {
-          console.error(`[Dinou Plugin Error: "${plugin.name || "unnamed"}"]:`, pluginErr);
-          return new Response("Internal Server Error", { status: 500 });
         }
       }
+    } finally {
+      rootContext._allowRewrite = false;
+    }
+  } else {
+    rootContext._allowRewrite = false;
+  }
+
+  // Apply validated rewrite target across Dinou's internal transport channels
+  if (rewriteState) {
+    if (cspNonceHolder) {
+      cspNonceHolder.rewriteMeta = { ...rewriteState };
+    }
+    if (isRscPageOrPayloadWireRequest || isRscErrorWireRequest) {
+      const prefixMatch = originalUrlPathname.match(
+        /^(\/____rsc_(?:page|payload)(?:_(?:old_static|old|static))?____|\/____rsc_payload_error____)/
+      );
+      let wirePrefix = prefixMatch ? prefixMatch[1] : "/____rsc_page____";
+      if (
+        isRscPageOrPayloadWireRequest &&
+        rewriteState.clientCache !== "preserve" &&
+        wirePrefix.includes("_static")
+      ) {
+        wirePrefix = wirePrefix.replace(/_old_static____$/, "_old____").replace(/_static____$/, "____");
+      }
+      pathname =
+        wirePrefix +
+        (rewriteState.targetPath === "/" ? "" : rewriteState.targetPath);
+    } else if (isRscLayoutWireRequest) {
+      const prefixMatch = originalUrlPathname.match(
+        /^(\/____rsc_layout(?:_(?:old_static|old|static))?____)/
+      );
+      let wirePrefix = prefixMatch ? prefixMatch[1] : "/____rsc_layout____";
+      if (
+        rewriteState.clientCache !== "preserve" &&
+        wirePrefix.includes("_static")
+      ) {
+        wirePrefix = wirePrefix.replace(/_old_static____$/, "_old____").replace(/_static____$/, "____");
+      }
+      const targetDecoded = decodePathSegmentsSafely(rewriteState.targetPath);
+      if (targetDecoded.invalid) {
+        return new Response("Bad Request", { status: 400 });
+      }
+      const srcFolderForLayout = path.resolve(process.cwd(), "src");
+      const rewrittenLayoutChain = getActiveLayoutChain(
+        targetDecoded.segments,
+        queryObj,
+        srcFolderForLayout
+      );
+      if (rewrittenLayoutChain.length === 0) {
+        // Rewritten target has `no_layout`
+        return new Response(null, {
+          status: 204,
+          headers: {
+            "X-Dinou-Rewritten": "1",
+            "X-Dinou-Layout-Key": "__NONE__",
+            "Cache-Control": "no-store, no-cache, must-revalidate",
+          },
+        });
+      }
+      const leafCleanKey = rewrittenLayoutChain[0].cleanLayoutKey;
+      const encodedLeafKey = leafCleanKey
+        ? leafCleanKey
+            .split("/")
+            .map((seg) => encodeURIComponent(seg))
+            .join("/")
+        : "";
+      pathname = wirePrefix + (encodedLeafKey ? "/" + encodedLeafKey : "");
+    } else if (isSlotWireRequest) {
+      rewrittenSlotCurrentPath = rewriteState.targetPath;
+    } else if (!isServerFunctionRequest) {
+      pathname = rewriteState.targetPath;
+    }
+  } else if (
+    isRscLayoutWireRequest &&
+    typeof headersObj["x-dinou-target-path"] === "string" &&
+    headersObj["x-dinou-target-path"].startsWith("/")
+  ) {
+    // Security invariant: if a client supplied `X-Dinou-Target-Path` on a layout fetch
+    // and no rewrite occurred, verify that the requested layout key is actually part of
+    // `X-Dinou-Target-Path`'s active layout chain (prevents forging `X-Dinou-Target-Path: /public`
+    // to bypass RBAC guards on `/____rsc_layout____/protected-layout`).
+    const rawRequestedLayout = (
+      originalUrlPathname.endsWith("/")
+        ? originalUrlPathname
+        : originalUrlPathname + "/"
+    ).replace(/^\/____rsc_layout(?:_(?:old_static|old|static))?____/, "");
+    const decodedReqLayout = decodePathSegmentsSafely(rawRequestedLayout);
+    const decodedTargetPage = decodePathSegmentsSafely(logicalPathname);
+    if (decodedReqLayout.invalid || decodedTargetPage.invalid) {
+      return new Response("Bad Request", { status: 400 });
+    }
+    const requestedCleanKey = decodedReqLayout.segments.join("/");
+    const srcFolderForVerify = path.resolve(process.cwd(), "src");
+    const targetChain = getActiveLayoutChain(
+      decodedTargetPage.segments,
+      queryObj,
+      srcFolderForVerify
+    );
+    const isLayoutAllowedForTarget = targetChain.some(
+      (entry) => String(entry.cleanLayoutKey || "") === requestedCleanKey
+    );
+    if (!isLayoutAllowedForTarget) {
+      return new Response("Forbidden", { status: 403 });
     }
   }
 
@@ -2606,7 +2853,90 @@ async function handleRequestInner(request, platformContext = {}, cspNonceHolder 
       }
       const { fn } = resolvedSf;
 
-      const context = createServerFunctionContext(simReq, bridge, platformContext);
+      const sfPublicPath =
+        typeof headersObj["x-dinou-current-path"] === "string" &&
+        headersObj["x-dinou-current-path"].startsWith("/")
+          ? headersObj["x-dinou-current-path"].split("?")[0].split("#")[0] || "/"
+          : "/";
+      let cachedSfResolvedPath;
+      const resolveSfRewrittenPath = async (candidatePublicPath) => {
+        if (cachedSfResolvedPath !== undefined) return cachedSfResolvedPath;
+        const cleanCandidate =
+          typeof candidatePublicPath === "string" && candidatePublicPath.startsWith("/")
+            ? candidatePublicPath.split("?")[0].split("#")[0] || "/"
+            : sfPublicPath;
+        if (!cfg.plugins || !Array.isArray(cfg.plugins) || cfg.plugins.length === 0) {
+          cachedSfResolvedPath = cleanCandidate;
+          return cachedSfResolvedPath;
+        }
+        let probedTarget = cleanCandidate;
+        let probeRewrites = 0;
+        const probeQuery = {};
+        const probeSimReq = {
+          path: cleanCandidate,
+          publicPath: cleanCandidate,
+          rawPath: cleanCandidate,
+          rewritten: false,
+          isRscRequest: false,
+          isInternalEndpoint: false,
+          url: cleanCandidate,
+          query: probeQuery,
+          headers: headersObj,
+          cookies: cookiesObj,
+          method: "GET",
+        };
+        const probeBridge = new WebResponseBridge(platformContext);
+        const probeUrl = new URL(cleanCandidate, url.origin);
+        const probeRequest = new Request(probeUrl.toString(), {
+          method: "GET",
+          headers: request.headers,
+        });
+        const probeCtx = createRequestContext(probeSimReq, probeBridge, platformContext);
+        probeCtx._allowRewrite = true;
+        probeCtx.rewrite = (rawTarget, opts = {}) => {
+          probeRewrites += 1;
+          if (probeRewrites > MAX_REWRITES) {
+            throw new Error(`[Dinou] Exceeded maximum rewrite depth (${MAX_REWRITES}).`);
+          }
+          const v = validateRewriteTarget(rawTarget);
+          if (!v.ok) {
+            throw new Error(`[Dinou] Invalid rewrite target: ${v.reason}`);
+          }
+          probedTarget = v.pathname;
+          probeSimReq.path = v.pathname;
+          probeCtx.req.path = v.pathname;
+          probeCtx.req.rewritten = true;
+          return { $$dinouRewrite: true, target: v.pathname, options: opts };
+        };
+        try {
+          for (const plugin of cfg.plugins) {
+            if (typeof plugin.onRequest === "function") {
+              const res = await requestStorage.run(probeCtx, () =>
+                plugin.onRequest(probeRequest, probeCtx)
+              );
+              if (res instanceof Response || probeBridge._resolved || probeBridge.headersSent) {
+                break;
+              }
+              if (res && typeof res === "object" && res.$$dinouRewrite === true) {
+                break;
+              }
+            }
+          }
+        } catch {}
+        probeCtx._allowRewrite = false;
+        cachedSfResolvedPath = probedTarget;
+        return cachedSfResolvedPath;
+      };
+
+      const sfReq = {
+        ...simReq,
+        publicPath: sfPublicPath,
+        _publicPath: sfPublicPath,
+        _resolveRewrittenPath: resolveSfRewrittenPath,
+      };
+      const context = createServerFunctionContext(sfReq, bridge, platformContext);
+      context._publicPath = sfPublicPath;
+      context._resolveRewrittenPath = resolveSfRewrittenPath;
       copyCustomContextProperties(rootContext, context);
       const attachServerFunctionRevalidatedHint = () => {
         const hint = context?._revalidatedHint;
@@ -2747,16 +3077,23 @@ async function handleRequestInner(request, platformContext = {}, cspNonceHolder 
 
           const progReq = {
             ...simReq,
+            publicPath: logicalPathname,
+            _publicPath: logicalPathname,
+            _resolvedPath: rewriteState?.targetPath || logicalPathname,
             headers: {
               ...simReq.headers,
-              "x-dinou-current-path": simReq.headers["x-dinou-current-path"] || pathname,
+              "x-dinou-current-path":
+                simReq.headers["x-dinou-current-path"] || logicalPathname,
             },
           };
           const context = createServerFunctionContext(progReq, bridge, platformContext);
+          context._publicPath = logicalPathname;
+          context._resolvedPath = rewriteState?.targetPath || logicalPathname;
           copyCustomContextProperties(rootContext, context);
 
-          let redirectTarget = isSafeRelativeRedirectPath(pathname + url.search)
-            ? pathname + url.search
+          const prgPublicPath = originalUrlPathname + url.search;
+          let redirectTarget = isSafeRelativeRedirectPath(prgPublicPath)
+            ? prgPublicPath
             : "/";
           try {
             await requestStorage.run(context, async () => {
@@ -2907,6 +3244,7 @@ async function handleRequestInner(request, platformContext = {}, cspNonceHolder 
         rawFreshParam.toLowerCase() !== "false";
 
       const rawCurrentPath =
+        rewrittenSlotCurrentPath ||
         request.headers?.get?.("x-dinou-current-path") ||
         simReq.headers?.["x-dinou-current-path"] ||
         "/";
@@ -2996,6 +3334,16 @@ async function handleRequestInner(request, platformContext = {}, cspNonceHolder 
       const leafLayout = perimeterLayoutChain[0];
       layoutPath = leafLayout.layoutPath;
       layoutParams = leafLayout.dParams || dynamicParams;
+    }
+    if (!isLayoutReq && cspNonceHolder) {
+      const resolvedPageLayoutKey =
+        perimeterLayoutChain.length > 0
+          ? perimeterLayoutChain[0].layoutRoutePath || "/"
+          : null;
+      cspNonceHolder.rewriteMeta = {
+        ...(cspNonceHolder.rewriteMeta || {}),
+        activeLayoutKey: resolvedPageLayoutKey,
+      };
     }
 
     const dynamicState =
@@ -3100,6 +3448,17 @@ async function handleRequestInner(request, platformContext = {}, cspNonceHolder 
         bridge.setHeader("X-Dinou-Revalidate", String(resolvedRscRevalidate));
       }
     };
+
+    if (isPathBlocked && !isLayoutReq && cspNonceHolder && Array.isArray(blockedLayoutAncestors)) {
+      const unblockedLayoutKey =
+        blockedLayoutAncestors.length > 0
+          ? blockedLayoutAncestors[0].layoutRoutePath || "/"
+          : null;
+      cspNonceHolder.rewriteMeta = {
+        ...(cspNonceHolder.rewriteMeta || {}),
+        activeLayoutKey: unblockedLayoutKey,
+      };
+    }
 
     if (isPathBlocked) {
       // Causal _old hydration protection: if an in-flight tab received 200 HTML at buildId=T1
@@ -4749,6 +5108,16 @@ async function handleRequestInner(request, platformContext = {}, cspNonceHolder 
   // 1. Evaluate ancestor layouts root-to-child FIRST so a parent layout perimeter guard
   // (`validateParams` returning false or `allowISG: false`) halts before child layouts/pages run.
   const activeLayoutsForRoute = getActiveLayoutChain(reqSegments, queryObj, srcFolder);
+  if (cspNonceHolder) {
+    const resolvedDocLayoutKey =
+      activeLayoutsForRoute.length > 0
+        ? activeLayoutsForRoute[0].layoutRoutePath || "/"
+        : null;
+    cspNonceHolder.rewriteMeta = {
+      ...(cspNonceHolder.rewriteMeta || {}),
+      activeLayoutKey: resolvedDocLayoutKey,
+    };
+  }
   if (activeLayoutsForRoute.length > 0) {
     await requestStorage.run(rootContext, async () => {
       const entriesNeedingMeta = [];
@@ -5952,6 +6321,16 @@ async function handleRequestInner(request, platformContext = {}, cspNonceHolder 
       blockedLayoutIdx >= 0
         ? activeLayoutsForRoute.slice(blockedLayoutIdx + 1)
         : activeLayoutsForRoute;
+    if (cspNonceHolder && blockedLayoutIdx >= 0) {
+      const unblockedDocLayoutKey =
+        effectiveLayoutsForRender.length > 0
+          ? effectiveLayoutsForRender[0].layoutRoutePath || "/"
+          : null;
+      cspNonceHolder.rewriteMeta = {
+        ...(cspNonceHolder.rewriteMeta || {}),
+        activeLayoutKey: unblockedDocLayoutKey,
+      };
+    }
 
     // Concurrency Stampede Protection (Production only, never share dynamic streams in dev or requests with user/plugin cookies)
     const preRenderPluginCookiesCount = bridge.cookies.length;
