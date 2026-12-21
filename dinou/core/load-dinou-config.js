@@ -36,6 +36,7 @@ const ROOT_SETUP_FILENAMES = new Set([
 
 const PROD_CONFIG_PROMISES_SYM = Symbol.for("dinou.config.prodPromisesByCwd");
 const DEV_CONFIG_CACHE_SYM = Symbol.for("dinou.config.devCacheByCwd");
+const DEV_TRACKED_DEPS_SYM = Symbol.for("dinou.config.trackedDepsByCwd");
 const DEV_IMPORT_COUNTER_SYM = Symbol.for("dinou.config.devImportCounter");
 const CONFIG_LOAD_FAILED_SYM = Symbol.for("dinou.config.loadFailed");
 
@@ -48,6 +49,48 @@ const devConfigCacheByCwd =
   typeof globalThis !== "undefined"
     ? (globalThis[DEV_CONFIG_CACHE_SYM] ||= new Map())
     : new Map();
+const devTrackedDepsByCwd =
+  typeof globalThis !== "undefined"
+    ? (globalThis[DEV_TRACKED_DEPS_SYM] ||= new Map())
+    : new Map();
+
+function normalizeTrackedPath(filePath) {
+  const resolved = path.resolve(filePath);
+  return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+}
+
+function areTrackedDepsFresh(deps) {
+  if (!Array.isArray(deps) || deps.length === 0) return true;
+  for (const dep of deps) {
+    try {
+      const st = statSync(dep.filePath);
+      if (st.mtimeMs !== dep.mtimeMs || st.size !== dep.size) {
+        return false;
+      }
+    } catch (e) {
+      return false;
+    }
+  }
+  return true;
+}
+
+export function isDinouConfigLoadFailed(cfg) {
+  return Boolean(cfg && typeof cfg === "object" && cfg[CONFIG_LOAD_FAILED_SYM]);
+}
+
+export function isTrackedDinouConfigDependency(filePath, customCwd) {
+  if (!filePath) return false;
+  const cwd = resolveCwd(customCwd);
+  const trackedSet = devTrackedDepsByCwd.get(cwd);
+  if (!trackedSet || trackedSet.size === 0) return false;
+  return trackedSet.has(normalizeTrackedPath(filePath));
+}
+
+export function getDinouConfigTrackedDepsCount(customCwd) {
+  const cwd = resolveCwd(customCwd);
+  const trackedSet = devTrackedDepsByCwd.get(cwd);
+  return trackedSet ? trackedSet.size : 0;
+}
 let localDevImportCounter = 0;
 const AUTO_LOADED_PROD_CONFIG = Symbol.for("dinou.autoLoadedProdConfig");
 
@@ -363,7 +406,7 @@ export async function prepareDist1ServerEntries({
   };
 }
 
-async function loadConfigFromDisk(cwd, isDev, configFile) {
+async function loadConfigFromDisk(cwd, isDev, configFile, trackedDepsOut) {
   if (!configFile) {
     const prebuiltDist1 = path.resolve(
       cwd,
@@ -389,6 +432,9 @@ async function loadConfigFromDisk(cwd, isDev, configFile) {
   let lastErr = null;
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
     let tempBundledPath = null;
+    if (Array.isArray(trackedDepsOut)) {
+      trackedDepsOut.length = 0;
+    }
     try {
       let loaded;
       const prebuiltDist1 = path.resolve(
@@ -415,10 +461,12 @@ async function loadConfigFromDisk(cwd, isDev, configFile) {
         const { esbuildTsconfigAliasesPlugin } = await import(
           "./tsconfig-aliases.js"
         );
-        await esbuild.build({
+        const buildResult = await esbuild.build({
           entryPoints: [configFile],
           outfile: tempBundledPath,
+          absWorkingDir: cwd,
           bundle: true,
+          metafile: Boolean(isDev),
           format: "esm",
           platform: "node",
           packages: "external",
@@ -432,6 +480,32 @@ async function loadConfigFromDisk(cwd, isDev, configFile) {
             }),
           ],
         });
+        if (isDev && Array.isArray(trackedDepsOut) && buildResult?.metafile?.inputs) {
+          const resolvedConfigFile = normalizeTrackedPath(configFile);
+          for (const relInput of Object.keys(buildResult.metafile.inputs)) {
+            // Skip synthetic esbuild plugin namespaces (e.g. "dinou-config-shim:...") while allowing Windows drive letters
+            if (relInput.includes(":") && !/^[A-Za-z]:[\\/]/.test(relInput)) {
+              continue;
+            }
+            const absInput = path.resolve(cwd, relInput);
+            if (absInput.includes(`${path.sep}node_modules${path.sep}`)) {
+              continue;
+            }
+            if (normalizeTrackedPath(absInput) === resolvedConfigFile) {
+              continue;
+            }
+            try {
+              const st = statSync(absInput);
+              if (st.isFile()) {
+                trackedDepsOut.push({
+                  filePath: absInput,
+                  mtimeMs: st.mtimeMs,
+                  size: st.size,
+                });
+              }
+            } catch (e) {}
+          }
+        }
         loaded = await import(pathToFileURL(tempBundledPath).href);
       } else if (!isDev && existsSync(prebuiltDist1)) {
         loaded = await import(pathToFileURL(prebuiltDist1).href);
@@ -560,14 +634,16 @@ async function getDinouConfig(customCwd) {
       cachedDev &&
       cachedDev.filePath === configFile &&
       cachedDev.mtimeMs === mtimeMs &&
-      cachedDev.size === size
+      cachedDev.size === size &&
+      areTrackedDepsFresh(cachedDev.deps)
     ) {
       if (cachedDev.promise) return cachedDev.promise;
       dinouConfig = cachedDev.config;
       return cachedDev.config;
     }
 
-    const devPromise = loadConfigFromDisk(cwd, true, configFile)
+    const trackedDeps = [];
+    const devPromise = loadConfigFromDisk(cwd, true, configFile, trackedDeps)
       .then((cfg) => {
         const current = devConfigCacheByCwd.get(cwd);
         if (current && current.promise === devPromise) {
@@ -578,9 +654,14 @@ async function getDinouConfig(customCwd) {
               filePath: configFile,
               mtimeMs,
               size,
+              deps: trackedDeps,
               config: cfg,
               promise: null,
             });
+            devTrackedDepsByCwd.set(
+              cwd,
+              new Set(trackedDeps.map((dep) => normalizeTrackedPath(dep.filePath)))
+            );
           }
         }
         return cfg;
@@ -596,6 +677,7 @@ async function getDinouConfig(customCwd) {
       filePath: configFile,
       mtimeMs,
       size,
+      deps: trackedDeps,
       config: null,
       promise: devPromise,
     });
@@ -625,6 +707,9 @@ export default {
   getDinouConfig,
   findDinouConfigFile,
   isWatchedDinouConfigOrSetupFile,
+  isTrackedDinouConfigDependency,
+  getDinouConfigTrackedDepsCount,
+  isDinouConfigLoadFailed,
   clearDinouConfigCache,
   prepareDist1ServerEntries,
   DINOU_CONFIG_FILENAMES,
