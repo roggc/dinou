@@ -53,7 +53,7 @@ All commands accept **`-u` / `--unvendorized`** (e.g. `npm run dev -- -u`, `npx 
 
 | Command | Bundler Variants (`:esbuild` default, `:rollup`, `:webpack`) | Description |
 | :--- | :--- | :--- |
-| `dinou dev` | `dev:esbuild`, `dev:rollup`, `dev:webpack` | Start development server with HMR & Fast Refresh. |
+| `dinou dev` | `dev:esbuild`, `dev:rollup`, `dev:webpack` | Start dev server with HMR, Fast Refresh & two-tier Dev Error Overlay (`DINOU_DEV_OVERLAY=false` to disable). |
 | `dinou build` / `build:node` | `build:node:{esbuild,rollup,webpack}` | Build production bundle and pre-render static routes for Node.js (and Netlify). |
 | `dinou start` / `start:node` | `start:node:{esbuild,rollup,webpack}` | Start production Node.js server (`.dinou/node/server.mjs`). |
 | `dinou build:netlify` | `build:netlify:{esbuild,rollup,webpack}` | Build dedicated single-file AOT Netlify Functions v2 bundle (`.dinou/netlify/functions/ssr.mjs`). |
@@ -200,19 +200,16 @@ Dinou features three orthogonal caching and rendering dimensions—**Horizontal*
 
 ### 5.1. Dimension 1: Horizontal Segmentation (Layout vs. Page Isolation)
 
-In Dinou, **`layout.tsx` (`layout_functions.ts`)** and **`page.tsx` (`page_functions.ts`)** have **completely independent cache lifecycles** and storage artifacts:
-- Layout artifacts: `layout.rsc` + `layout.metadata.json` (with its own `revalidate` TTL and `getCacheTags`).
-- Page artifacts: `page.rsc` + `index.html` + `metadata.json` (with its own `revalidate` TTL and `getCacheTags`).
+In Dinou, **`layout.tsx` (`layout_functions.ts`)** and **`page.tsx` (`page_functions.ts`)** have **independent cache lifecycles** (each with its own `revalidate` TTL and `getCacheTags`):
+- Layout artifacts: `layout.rsc` + `layout.metadata.json`; Page artifacts: `page.rsc` + `index.html` + `metadata.json`.
 
 #### Asymmetric Combinations Supported:
-1. **Static Layout (`revalidate = false`) + Dynamic Page (`revalidate = 0`)**: On every request or SPA navigation, the layout is served from cache (`layout.rsc`) without re-executing `layout.tsx`, while `page.tsx` renders dynamically.
-2. **Dynamic Layout (`revalidate = 0`) + Static Page (`revalidate = false`)**: The page payload (`page.rsc`) stays cached while the layout evaluates dynamically per request.
+1. **Static Layout (`revalidate = false`) + Dynamic Page (`revalidate = 0`)**: Layout stays cached (`layout.rsc`) without re-executing `layout.tsx` while `page.tsx` renders dynamically.
+2. **Dynamic Layout (`revalidate = 0`) + Static Page (`revalidate = false`)**: `page.rsc` stays cached while the layout evaluates dynamically per request.
 3. **Independent ISR Timers**: e.g., Layout `revalidate = 3600` (1h) + Page `revalidate = 10` (10s).
 
 #### Surgical Revalidation & Zero Hydration Mismatch (`Lazy HTML Re-Composition`):
-When you invalidate **only** a layout (`revalidateLayout("/dashboard")` or `revalidateTag("layout-tag")`):
-- Dinou regenerates **only** `layout.rsc` without re-executing child `page.tsx` components (preserving all cached child `page.rsc` payloads).
-- On the next hard request or F5 reload, if an ancestor `layout.rsc` is newer than the cached `index.html`, Dinou **lazily re-composes `index.html`** from the fresh `layout.rsc` + cached `page.rsc`, guaranteeing **zero React hydration mismatch** without cascading page re-renders.
+When invalidating **only** a layout (`revalidateLayout("/dashboard")` or `revalidateTag("layout-tag")`), Dinou regenerates **only** `layout.rsc` (preserving cached child `page.rsc` payloads). On the next hard request/F5, if an ancestor `layout.rsc` is newer than `index.html`, Dinou **lazily re-composes `index.html`** from fresh `layout.rsc` + cached `page.rsc`, guaranteeing **zero React hydration mismatch** without cascading page re-renders.
 
 ---
 
@@ -236,22 +233,10 @@ export default async function DashboardPage() {
 ```
 
 #### Key Capabilities & Rules of `<DinouCacheSlot>`:
-- **Props:**
-  - `id?: string`: Explicit slot identifier (auto-derived if omitted, though explicit `id` is recommended for live client `refreshSlot`).
-  - `tag?: string` / `tags?: string[]`: Semantic cache tags for `revalidateTag(tag)` and `refreshSlot(tag)`.
-  - `revalidate?: number | false`: Slot TTL in seconds (`0` or `< 1` = never cached; `>= 1` = time-based Micro-ISR; `false` or omitted = cached until invalidated).
-  - `children`: Either JSX (`<AsyncServerComponent />`) or a lazy factory function (`() => <AsyncServerComponent />`).
-- **Works in Both Dynamic & Static Hosts:**
-  - Inside a **Dynamic Page (`revalidate = 0`)**: The host page re-renders on every request, while `<DinouCacheSlot>` subtrees hit cache without re-running their DB queries.
-  - Inside a **Static Page (`revalidate = false` or `ppr = true` Static Shell)**: `revalidateTag(tag)` updates the slot and re-composes the static host/shell. On TTL expiry (`revalidate >= 1`), Dinou uses **non-blocking Background SWR**: serving cached `index.html`/`shell.html` immediately (`0ms` TTFB) while regenerating `slot.json` and recomposing host HTML/RSC in the background.
-- **Nested `<DinouCacheSlot>` Isolation:** A `<DinouCacheSlot>` can contain inner `<DinouCacheSlot>` components. Invalidating or refreshing the **inner** slot re-evaluates **only** the inner slot while the outer slot stays cached.
-- **Client Components & Server Action Props Inside Slots:** `<DinouCacheSlot>` subtrees can render `"use client"` components and pass `"use server"` functions as props; Dinou preserves client reference manifests and action bindings across slot serialization.
-- **Stampede Protection:** Concurrent cache-miss requests for the same slot key are deduplicated in-flight onto a single render promise.
-- **Live Client-Side Surgical Refresh (`refreshSlot`):**
-  Call `refreshSlot(idOrTag, { fresh?: boolean })` (from `"dinou"`) or `useRouter().refreshSlot(idOrTag, { fresh?: boolean })` from any Client Component:
-  - Targets a specific slot by **`id`**, by **`tag`**, or **all mounted slots via wildcard `"*"`**.
-  - `{ fresh: true }` forces a cache bypass and updates the server slot cache; `{ fresh: false }` (default) serves from cache unless expired/invalidated.
-  - **100% State Preservation:** Updating a slot in the browser surgically patches only that slot's Virtual DOM subtree; sibling Client Components in the layout, page, or other slots keep 100% of their local React state (`useState`, inputs, counters).
+- **Props:** `id?: string` (auto-derived if omitted; explicit `id` recommended for `refreshSlot`), `tag?: string` / `tags?: string[]` (for `revalidateTag`/`refreshSlot`), `revalidate?: number | false` (`0` or `< 1` = never cached; `>= 1` = Micro-ISR TTL in seconds; `false`/omitted = until invalidated), `children` (JSX or lazy `() => <Component />`).
+- **Dynamic & Static Hosts:** Works inside **Dynamic Pages (`revalidate = 0`)** (host re-renders while slots hit cache) and **Static/PPR Hosts** (`revalidateTag` updates the slot & recomposes host; TTL expiry uses **non-blocking Background SWR** with `0ms` TTFB).
+- **Nesting, Client/Server Props & Stampede Protection:** Supports nested `<DinouCacheSlot>` isolation (refreshing inner keeps outer cached), `"use client"` components + `"use server"` props inside slots, and in-flight cache-miss deduplication.
+- **Live Client Refresh (`refreshSlot`):** Call `refreshSlot(idOrTag, { fresh?: boolean })` (`"dinou"`) or `useRouter().refreshSlot(...)` targeting by **`id`**, **`tag`**, or wildcard **`"*"`** (`fresh: true` bypasses & updates cache). Patches only that slot's Virtual DOM with **100% sibling client state preservation**.
 
 ---
 
@@ -308,9 +293,9 @@ import {
 
 | Primitive | Scope | Signature / Props | Key Behavior |
 | :--- | :--- | :--- | :--- |
-| `<Link>` | Universal | `href` (or `to`), `params?`, `from?`, `prefetch?: boolean` (`true`), `fresh?: boolean` (`false`) | Soft SPA navigation; hover RSC prefetch (`prefetch`); `fresh` bypasses `pageCache`. Interpolates `[param]`/`[[param]]`/`[...slug]`/`[[...slug]]` via `params` and validates/resolves relative paths (`"sub"`, `"./sub"`, `"../other"`) via `from` (pre-bound in `"./dinou"`). |
+| `<Link>` | Universal | `href` (or `to`), `params?`, `from?`, `prefetch?: boolean` (`true`), `fresh?: boolean` (`false`) | Soft SPA navigation; hover RSC prefetch (`prefetch`); `fresh` bypasses `pageCache`. Interpolates `[param]`/`[[param]]`/`[...slug]`/`[[...slug]]` via `params` and validates relative paths via `from` (pre-bound in `"./dinou"`). For hard browser navigation on same-origin `<a>`, add `data-dinou-reload`, `data-no-spa`, or `rel="external"`. |
 | `useRouter()` | Client | `{ push, replace, back, forward, refresh, refreshSlot }` | `push`/`replace(href, { fresh?, params?, from? })` (`from` pre-bound in `"./dinou"`), `refresh({ layout?: boolean })` (page RSC, or layout + page when `layout: true`), `refreshSlot(idOrTag, { fresh? })`. |
-| `usePathname()` | Universal | `() => string` | Returns current URL pathname (e.g. `"/blog/hello"`). Works in both Server Components and Client Components. |
+| `usePathname()` | Universal | `() => string` | Returns current public URL pathname (e.g. `"/blog/hello"`). Works in Server & Client Components (rewrite- and hydration-safe). |
 | `useSearchParams()` | Universal | `() => URLSearchParams` | Read-only `URLSearchParams`. **Server Components:** reads `ctx.req.query` (PPR hole inside `<Suspense>` on `ppr = true`; dynamic bailout outside `<Suspense>`). **Client Components:** stays in Static/PPR Shell, hydrates empty via `useSyncExternalStore` (zero `#418`), then syncs with live URL. |
 | `useNavigationLoading()` | Client | `() => boolean` | Returns `true` while a client-side route transition is in flight. |
 | `redirect(url)` | Universal | `(destination: string) => ReactNode` | In `getProps` or Server Functions/Components before headers flush: sends real HTTP `302 Found` (or `x-rsc-redirect` on soft RSC navigation) and short-circuits rendering. If streaming has already started or on client: renders `<ClientRedirect to={destination} />`. |
@@ -343,8 +328,8 @@ export async function updateThemeAction(theme: string) {
   res.setHeader("X-Custom-Header", "updated");
 }
 ```
-- `ctx.req`: `{ query, cookies, headers, path, rawPath, isRscRequest, method, env, ctx }` (`req.path` is normalized even on internal `/____rsc_*` SPA fetches).
-- `ctx.res`: `{ cookie(name, val, opts?), clearCookie(name, opts?), setHeader(name, val), status(code), redirect(statusOrUrl, url?) }`
+- `ctx.req`: `{ query, cookies, headers, path, publicPath, rawPath, rewritten, isRscRequest, isInternalEndpoint, method, env, ctx }` (`path` is normalized on `/____rsc_*` fetches and updated by `context.rewrite()`; `publicPath` holds the original browser URL).
+- `ctx.res`: `{ cookie(name, val, opts?), clearCookie(name, opts?), setHeader(name, val), status(code), redirect(statusOrUrl, url?) }`; `ctx.cspNonce` stamps per-request `nonce="..."` onto HTML `<script>` tags at HTTP delivery.
 - `ctx.env` / `ctx.ctx`: Unified zero-copy `DinouEnv` proxy across Cloudflare bindings (`env.DB`, `env.KV`, `env.R2`, secrets), `Netlify.env`, `process.env`, and `Deno.env`, plus platform context (`ctx.waitUntil`).
 
 ### Server-to-Client Promise Streaming (`use(promise)`)
@@ -400,10 +385,10 @@ await revalidateLayout("/dashboard");     // Purges only layout.rsc (preserves c
 
 ## 8. Configuration (`dinou.config.ts`), Middleware (`onRequest`) & Storage Adapters
 
-Create `dinou.config.ts` (or `.mjs` / `.js` / `.cjs`) at the project root using `defineConfig` from `"dinou"` (or `"dinou/config"`). Config files and plugins are compiled AOT into every production bundle (zero runtime `esbuild` dependency) and hot-reload in `dinou dev`:
+Create `dinou.config.ts` (or `.mjs` / `.js` / `.cjs`) at the project root using `defineConfig` from `"dinou"` or `"dinou/config"`. Config files, plugins, and local transitive imports hot-reload in `dinou dev` and compile AOT into every production bundle (zero runtime `esbuild` dependency):
 
 ```ts
-import { defineConfig } from "dinou";
+import { defineConfig, getEffectiveHost } from "dinou/config";
 import { RedisStorage } from "dinou/server";
 
 export default defineConfig({
@@ -414,21 +399,33 @@ export default defineConfig({
   htmlEtag: true,              // Default: true (precomputed weak ETag + 304 Not Modified on cached SSG/ISR HTML; false restores no-store)
   assetExtensions: ["glb"],    // Optional extra static binary/media extensions (auto-typed by dinou typegen)
   setupFiles: ["@/polyfills"], // Runs once at Line 1 before modules load (supports tsconfig aliases)
-  // storage: new RedisStorage(redisClient, { prefix: "dinou:", hydrateFromDisk: true }),
-  security: {                  // Optional HTTP & Server Function hardening (CSRF Origin & body limits)
+  // storage: new RedisStorage(redisClient, { prefix: "dinou:", hydrateFromDisk: true, timeoutMs: 5000 }),
+  security: {                  // Optional HTTP & Server Function hardening (CSRF Origin, body limits & rewrite header)
     trustProxy: false,         // Trust X-Forwarded-Host behind a trusted reverse proxy (or DINOU_TRUST_PROXY=true)
     allowedOrigins: [],        // Additional allowed origins/hosts for POST /____server_function____
     maxServerFunctionBodyBytes: 1_048_576, // Incoming body limit in bytes (default: 1 MB JSON / 10 MB multipart)
+    exposeRewrittenPathHeader: true,       // Default: true; set false to hide X-Dinou-Rewritten-Path in browsers
   },
   plugins: [
     {
-      name: "auth-and-webhooks",
-      // 1. Universal Web Standards HTTP Middleware & Webhook Handler (skipped during build-time SSG)
+      name: "auth-rewrites-and-webhooks",
+      // 1. Universal Web Standards HTTP Middleware, Rewrites & Webhooks (skipped during build-time SSG)
       async onRequest(request, context) {
         // context.req.path is normalized even on SPA /____rsc_* fetches
         if (context.req.path === "/api/health" && request.method === "GET") {
           return Response.json({ ok: true }); // Short-circuits React rendering (<2ms)
         }
+
+        // Server-side URL rewrite (preserves browser URL across SSR, SSG/ISR/PPR, SPA <Link>, slots & actions)
+        // Call without `return` to chain downstream plugins; `return context.rewrite(...)` stops further plugins.
+        // Options: { query?: "merge" | "replace" | "preserve", status?, varyOnHost?, clientCache?: "dynamic" | "preserve" }
+        const host = getEffectiveHost(request, context); // Honors X-Forwarded-Host only when security.trustProxy is true
+        if (host === "acme.example.com" && !context.req.path.startsWith("/tenants/")) {
+          context.rewrite(`/tenants/acme${context.req.path}`);
+        }
+
+        // Optional per-request CSP nonce (also auto-read from CSP response header or incoming x-nonce)
+        // context.cspNonce = crypto.randomUUID();
 
         // Mutate context for downstream Server Components & Server Functions
         context.user = { id: request.headers.get("x-user-id") ?? "guest" };
@@ -448,10 +445,10 @@ export default defineConfig({
 
 ### Pluggable ISR Storage Adapters (`"dinou/server"`)
 - `FileSystemStorage(baseDir?)`: Default on Node.js, Bun & Deno (persists to `.dinou/dist2`).
-- `CloudflareKVStorage(kvNamespace)`: Default on Cloudflare Workers when `env.DINOU_CACHE` KV binding is present (with cursor-paginated `keys()`).
-- `DenoKVStorage(kvInstance?)`: Default on Deno / Deno Deploy when Deno KV is available.
+- `CloudflareKVStorage(kvNamespace, options?)`: Default on Cloudflare Workers when `env.DINOU_CACHE` KV binding is present (`{ hydrateFromDisk?, timeoutMs? }`, distributed tombstones & cursor-paginated `keys()`).
+- `DenoKVStorage(kvInstance?, options?)`: Default on Deno / Deno Deploy when Deno KV is available (`{ hydrateFromDisk?, timeoutMs? }`).
 - `MemoryStorage({ hydrateFromDisk? })`: Default on Netlify Functions v2 (`hydrateFromDisk: true`) and isolated unit tests (`hydrateFromDisk: false`).
-- `RedisStorage(redisClient, prefixOrOptions?)`: Distributed cluster cache (`node-redis`, `ioredis`, Upstash) with cluster tombstones & tag invalidation timestamps.
+- `RedisStorage(redisClient, prefixOrOptions?)`: Distributed cluster cache (`node-redis`, `ioredis`, Upstash; `{ prefix?, hydrateFromDisk?, timeoutMs? }`, default `timeoutMs: 5000` / `DINOU_STORAGE_TIMEOUT_MS`).
 - Custom adapter: extend `StorageAdapter` (`get(key)`, `set(key, content, metadata?)`, `has(key)`, `delete(key)`, optional `keys(prefix?)`) or call `setStorageAdapter(adapter)`.
 
 ---
@@ -512,7 +509,7 @@ By default, Dinou runs in **Vendorized Mode**, resolving 31 pre-compiled zero-dr
 | `getContext` | Function (Server) | Returns `{ req, res, env, ctx, ...custom }` (`RequestContextStore`) from `AsyncLocalStorage` |
 | `noDynamic` | Function (Server) | Opts enclosing `<Suspense>` out of becoming a Dynamic PPR Hole on `ppr = true` routes |
 | `defineConfig` | Function | Type-safe helper for `dinou.config.{ts,mjs,js,cjs}` |
-| `PageProps<T, P>`, `LayoutProps<T, P>`, `SlotProps<T>`, `ErrorProps<T>`, `NotFoundProps<T, P>`, `PageFunctions<T, P>`, `LayoutFunctions<T, P>`, `RouteSegmentConfig`, `PPRConfig`, `StaticPathItem`, `StaticPathsResult`, `RouteParams<T>`, `LayoutParams<T>`, `LayoutSlots<T>`, `SlotParams<T>`, `ErrorParams<T>`, `DinouRoute`, `DinouLinkTarget`, `DinouFromRoute`, `DinouRoutePattern`, `DinouLayoutPattern`, `DinouSlotPattern`, `DinouErrorPattern`, `DinouNotFoundPattern`, `DinouSegmentPattern`, `DinouRouter`, `CleanRoutePath`, `ExtractRouteParams`, `ExtractSegmentParam`, `LinkProps`, `ScopedLinkProps`, `ScopedLinkComponent`, `ScopedUseRouterHook`, `ClientRedirectProps`, `NavigationOptions`, `DinouEnv`, `RequestContextStore`, `ResponseProxy`, `CookieOptions`, `Query`, `Cookies`, `Headers`, `DinouConfig`, `DinouSecurityConfig`, `DinouPlugin`, `ServerHookContext`, `NodeMiddleware` | TypeScript Types | Complete compile-time routing, segment prop, slot, relative navigation, context, env, and plugin types |
+| `PageProps<T, P>`, `LayoutProps<T, P>`, `SlotProps<T>`, `ErrorProps<T>`, `NotFoundProps<T, P>`, `PageFunctions<T, P>`, `LayoutFunctions<T, P>`, `RouteSegmentConfig`, `PPRConfig`, `StaticPathItem`, `StaticPathsResult`, `RouteParams<T>`, `LayoutParams<T>`, `LayoutSlots<T>`, `SlotParams<T>`, `ErrorParams<T>`, `DinouRoute`, `DinouLinkTarget`, `DinouFromRoute`, `DinouRoutePattern`, `DinouLayoutPattern`, `DinouSlotPattern`, `DinouErrorPattern`, `DinouNotFoundPattern`, `DinouSegmentPattern`, `DinouRouter`, `CleanRoutePath`, `ExtractRouteParams`, `ExtractSegmentParam`, `LinkProps`, `ScopedLinkProps`, `ScopedLinkComponent`, `ScopedUseRouterHook`, `ClientRedirectProps`, `NavigationOptions`, `DinouEnv`, `RequestContextStore`, `OnRequestContext`, `RewriteOptions`, `DinouRewriteResult`, `EffectiveHostOptions`, `ResponseProxy`, `CookieOptions`, `Query`, `Cookies`, `Headers`, `DinouConfig`, `DinouSecurityConfig`, `DinouPlugin`, `ServerHookContext`, `NodeMiddleware` | TypeScript Types | Complete compile-time routing, segment prop, slot, relative navigation, context, rewrite, env, and plugin types |
 
 ### Contextual Virtual Module `"./dinou"` (Inside `src/` Route & `@slot` Folders, or `"../dinou"` from Nested `components/`)
 | Export | Kind | Description |
@@ -526,19 +523,20 @@ By default, Dinou runs in **Vendorized Mode**, resolving 31 pre-compiled zero-dr
 | Export | Kind | Description |
 | :--- | :--- | :--- |
 | `DinouCacheSlot` | Server Component | `<DinouCacheSlot id? tag? tags? revalidate?>{children}</DinouCacheSlot>` |
-| `getContext` | Function (Server) | Returns `{ req, res, env, ctx, ...custom }` from `AsyncLocalStorage` (also in `"dinou"`) |
+| `getContext` | Function (Server) | Returns `{ req, res, env, ctx, cspNonce, ...custom }` from `AsyncLocalStorage` (also in `"dinou"`) |
 | `noDynamic` | Function (Server) | Opts enclosing `<Suspense>` out of becoming a Dynamic PPR Hole (also in `"dinou"`) |
+| `getEffectiveHost` | Function (Server) | `getEffectiveHost(request, context?, options?)` — normalized hostname respecting `security.trustProxy` (also in `"dinou/config"`) |
 | `revalidateTag` | Function (Server) | `await revalidateTag(tag)` — invalidates tagged pages, layouts & slots |
 | `revalidatePath` | Function (Server) | `await revalidatePath(path)` — invalidates route layout + page (supports relative paths in Server Functions) |
 | `revalidatePage` | Function (Server) | `await revalidatePage(path)` — invalidates only `page.rsc` + `index.html` |
 | `revalidateLayout` | Function (Server) | `await revalidateLayout(path)` — invalidates only `layout.rsc` (lazy HTML re-composition) |
 | `StorageAdapter`, `FileSystemStorage`, `CloudflareKVStorage`, `DenoKVStorage`, `MemoryStorage`, `RedisStorage`, `getStorageAdapter`, `setStorageAdapter` | Storage API | Pluggable cache storage engines for SSG / ISR / PPR / `DinouCacheSlot` |
-| `DinouCacheSlotProps`, `StorageItem`, `MemoryStorageOptions`, `RedisStorageOptions`, plus all routing, segment, slot, context & plugin types from `"dinou"` | TypeScript Types | Complete server-side & routing TypeScript definitions re-exported from `"dinou/server"` |
+| `DinouCacheSlotProps`, `StorageItem`, `MemoryStorageOptions`, `RedisStorageOptions`, `CloudflareKVStorageOptions`, `DenoKVStorageOptions`, plus all routing, segment, slot, rewrite, context & plugin types from `"dinou"` | TypeScript Types | Complete server-side & routing TypeScript definitions re-exported from `"dinou/server"` |
 
 ### Package `"dinou/config"` & Additional Subpaths
 | Subpath | Export / Purpose | Description |
 | :--- | :--- | :--- |
-| `"dinou/config"` | `defineConfig`, `getContext`, `noDynamic` (+ types from `index.d.ts`) | Dedicated config entry point (`dinou/core/config.js`) for `dinou.config.{ts,mjs,js,cjs}` |
+| `"dinou/config"` | `defineConfig`, `getContext`, `noDynamic`, `getEffectiveHost` (+ types from `index.d.ts`) | Dedicated config entry point (`dinou/core/config.js`) for `dinou.config.{ts,mjs,js,cjs}` |
 | `"dinou/env"` | Ambient TypeScript definitions | `/// <reference types="dinou/env" />` — declares module types for all 26 built-in static asset & media extensions |
 | `"dinou/adapters/{node,bun,deno,cloudflare,netlify}"` | Platform runtime adapters | Server entry points for each deployment runtime |
 
