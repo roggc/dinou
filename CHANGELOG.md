@@ -5,6 +5,29 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [10.3.1] - 2026-12-21
+
+### Added
+
+- **Hard-navigation opt-out attributes for same-origin `<a>` links (`dinou/core/client.jsx`, `dinou/core/client-webpack.jsx`)**:
+  - The global client router click listener (`onNavigate`) now skips same-origin `<a>` links carrying `data-dinou-reload`, `data-no-spa`, or `rel="external"` (token-matched), allowing full browser document navigations for OAuth start endpoints, downloads, billing redirects, and non-RSC `onRequest` middleware routes without falling through to `/____rsc_page____/*`.
+
+### Fixed
+
+- **Eliminated React 19 dev `key` warnings on sibling layout children (`dinou/core/render-jsx-to-client-jsx.js`)**:
+  - `replaceLayoutChildrenPlaceholder()` now assigns deterministic fallback keys (`__dinou_layout_children_<idx>` and `__dinou_layout_sibling_<idx>`) to replaced `{children}` elements and unkeyed static siblings in the same parent array (e.g. `<body>{children}<ToastViewport /></body>`), while preserving explicit user-provided keys and leaving unrelated arrays untouched.
+- **Hot-reloaded transitive local imports of `dinou.config.*` during `dinou dev` (`dinou/core/load-dinou-config.js`, `dinou/node/dev.js`)**:
+  - Enabled `metafile: true` and `absWorkingDir: cwd` on the dev `esbuild.build()` config bundle so all local transitive dependencies imported by `dinou.config.ts`/`.js`/`.mjs` are tracked (`areTrackedDepsFresh()` + `isTrackedDinouConfigDependency()`).
+  - Editing any nested server helper/middleware imported by `dinou.config.*` now immediately invalidates the dev config cache and triggers a config reload without touching `dinou.config.*` or restarting `dinou dev`, and recovers automatically after transient syntax errors in imported modules.
+- **Prevented hover prefetch from triggering unintended redirects on shared layouts while preserving fast hover→click navigation (`dinou/core/client.jsx`, `dinou/core/client-webpack.jsx`)**:
+  - In `getLayoutPayload()`, `x-rsc-redirect` responses now verify that both the current browser pathname (`matchesTargetPath`, requiring `resolvedTargetPath` during prefetch) and query string (`matchesSearch`) match the requested target route before invoking `executeRscRedirect()`, preventing hover prefetches on protected `<Link>`s sharing the current layout from navigating without a click.
+  - Skipped redundant prefetches for the exact current route (`cleanUrl === getCurrentRoute()`) in `window.__DINOU_PREFETCH__` while keeping fast clicks that promote an in-flight hover prefetch redirecting immediately without hanging.
+- **Fixed blank hydration screen on SSR `error.tsx` inside dynamic layout folders and recoverable layout navigation errors (`dinou/core/get-error-jsx.js`, `dinou/core/client.jsx`, `dinou/core/client-webpack.jsx`)**:
+  - Computed concrete `appliedLayoutKey` via `computeLayoutKeyFromFolder(rawFolderSegs, reqSegments, dParams)` in `get-error-jsx.js` so dynamic layout folders (e.g. `src/[lang]/layout.tsx`) inject `window.__DINOU_ACTIVE_LAYOUT__ = "/es"` instead of raw `"/[lang]"` (preventing `403 Forbidden` layout fetches during error-page hydration).
+  - Treated any non-OK (`!res.ok`, including `403`/`404`) non-Flight layout response as `isDinouNavError` in `getLayoutPayload()` and extracted `<RouterContent>` inside `<ErrorBoundary>` so rejected `layoutPromise` (and `no_layout` `pagePromise`) errors render the recoverable full-document `"Navigation Failed"` + `Retry` screen instead of unmounting the document root.
+- **Synchronized PPR `metadata.json.holes` 1-to-1 with composed `shell.html` in `revalidatePage()` (`dinou/core/cache-revalidate.js`)**:
+  - Extracted `currentMeta.holes` directly from the newly composed `newHtml` (`data-ppr-hole="..."`) after HTML composition, ensuring `metadata.json.holes` transitions cleanly to `[]` when a layout-only `revalidateLayout()` removes its last dynamic hole prior to an `onlyRefreshSlots: true` page refresh (keeping the 0-hole PPR fast path active immediately).
+
 ## [10.3.0] - 2026-12-17
 
 ### Added

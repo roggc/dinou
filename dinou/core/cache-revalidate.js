@@ -1261,6 +1261,19 @@ async function revalidatePage(reqPath, internalOptions = {}) {
               slotSnapshotGenTime = nextMonotonicGenTime(newGenTime);
             }
           }
+
+          // Keep metadata.holes strictly 1-to-1 with the newly composed shell.html
+          // (including when a layout-only revalidation drops its last hole down to `[]`
+          // prior to an `onlyRefreshSlots: true` page splice, preserving the 0-hole fast path).
+          if (isRoutePpr && didRenderNewHtml && typeof newHtml === "string") {
+            currentMeta.holes = Array.from(
+              new Set(
+                [...newHtml.matchAll(/data-ppr-hole="(ppr-hole-[a-zA-Z0-9_-]+)"/g)].map(
+                  (m) => m[1]
+                )
+              )
+            );
+          }
         });
       } catch (e) {
         if (e && e.$$type === "dinou-internal-redirect") {

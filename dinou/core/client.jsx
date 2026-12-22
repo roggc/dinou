@@ -1172,7 +1172,6 @@ const getPagePayload = (route, isPrefetch = false, version = 0) => {
         const contentType = (res.headers.get("content-type") || "").toLowerCase();
         if (
           !res.ok &&
-          res.status >= 500 &&
           !contentType.includes("text/x-component") &&
           res.headers.get("x-dinou-has-error") !== "true"
         ) {
@@ -1447,10 +1446,22 @@ const getLayoutPayload = (
           }
           if (res.headers.has("x-rsc-redirect")) {
             const redirectUrl = res.headers.get("x-rsc-redirect");
+            const currentPathname =
+              typeof window !== "undefined"
+                ? normalizeCachePathname(window.location.pathname)
+                : "";
+            const currentSearch =
+              typeof window !== "undefined" ? window.location.search || "" : "";
+            const matchesTargetPath = resolvedTargetPath
+              ? currentPathname === normalizeCachePathname(resolvedTargetPath)
+              : !isPrefetch;
+            const matchesSearch = staticExport || currentSearch === searchPart;
             const isCurrentLayout =
               typeof window !== "undefined" &&
               !isLayoutSuperseded() &&
-              resolveEffectiveLayoutKey(window.location.pathname) === layoutKey;
+              resolveEffectiveLayoutKey(window.location.pathname) === layoutKey &&
+              matchesTargetPath &&
+              matchesSearch;
             untrackActiveLayoutNavEntry();
             layoutCache.delete(cacheKey);
             try {
@@ -1499,7 +1510,6 @@ const getLayoutPayload = (
           const layoutContentType = (res.headers.get("content-type") || "").toLowerCase();
           if (
             !res.ok &&
-            res.status >= 500 &&
             !layoutContentType.includes("text/x-component") &&
             res.headers.get("x-dinou-has-error") !== "true"
           ) {
@@ -1907,6 +1917,16 @@ class ErrorBoundary extends Component {
 // 3. ROUTER COMPONENT
 // ====================================================================
 
+// Kept as a child component inside <ErrorBoundary> so rejected layoutPromise /
+// no_layout pagePromise errors (e.g. HTTP 403/500/offline `isDinouNavError`)
+// are caught by ErrorBoundary instead of unmounting the document root.
+function RouterContent({ navError, layoutPromise, pagePromise }) {
+  if (navError) {
+    return pagePromise ? use(pagePromise) : null;
+  }
+  return layoutPromise ? use(layoutPromise) : use(pagePromise);
+}
+
 function Router() {
   const [route, setRoute] = useState(getCurrentRoute());
   const [isPopState, setIsPopState] = useState(false);
@@ -2150,6 +2170,7 @@ function Router() {
       // 🛡️ PREFETCH PROTECTION: If it's a local hash, do nothing
       if (isHashChangeOnly(url)) return;
       const cleanUrl = String(url || "/").split("#")[0] || "/";
+      if (typeof window !== "undefined" && cleanUrl === getCurrentRoute()) return;
       const prefetchSearchPart = cleanUrl.includes("?")
         ? "?" + cleanUrl.split("?")[1]
         : "";
@@ -2198,10 +2219,14 @@ function Router() {
       // 🛡️ FIX: If the event was already processed (preventDefault called by Link), we ignore it.
       if (e.defaultPrevented) return;
       const anchor = e.target.closest("a");
+      const relTokens = (anchor?.getAttribute("rel") || "").toLowerCase().split(/\s+/);
       if (
         !anchor ||
         (anchor.target && anchor.target !== "_self") ||
         anchor.hasAttribute("download") ||
+        anchor.hasAttribute("data-dinou-reload") ||
+        anchor.hasAttribute("data-no-spa") ||
+        relTokens.includes("external") ||
         e.button !== 0 ||
         e.metaKey ||
         e.ctrlKey ||
@@ -2410,11 +2435,11 @@ function Router() {
         onError={isStaticExportMode() ? undefined : setNavError}
       >
         <DinouPageContext.Provider value={slotContextValue}>
-          {navError
-            ? (pagePromise ? use(pagePromise) : null)
-            : layoutPromise
-              ? use(layoutPromise)
-              : use(pagePromise)}
+          <RouterContent
+            navError={navError}
+            layoutPromise={layoutPromise}
+            pagePromise={pagePromise}
+          />
         </DinouPageContext.Provider>
       </ErrorBoundary>
     </RouterContext.Provider>

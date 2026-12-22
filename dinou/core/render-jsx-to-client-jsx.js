@@ -632,12 +632,35 @@ function replaceLayoutChildrenPlaceholder(node, replacement, placeholder) {
   }
   if (Array.isArray(node)) {
     let changed = false;
-    const mapped = node.map((item) => {
+    const mapped = node.map((item, idx) => {
       const updated = replaceLayoutChildrenPlaceholder(item, replacement, placeholder);
-      if (updated !== item) changed = true;
+      if (updated !== item) {
+        changed = true;
+        if (
+          updated &&
+          typeof updated === "object" &&
+          updated.$$typeof === Symbol.for("react.transitional.element") &&
+          updated.key == null
+        ) {
+          return cloneWithDevProps(updated, updated.props, `__dinou_layout_children_${idx}`);
+        }
+      }
       return updated;
     });
-    return changed ? mapped : node;
+    if (changed) {
+      return mapped.map((item, idx) => {
+        if (
+          item &&
+          typeof item === "object" &&
+          item.$$typeof === Symbol.for("react.transitional.element") &&
+          item.key == null
+        ) {
+          return cloneWithDevProps(item, item.props, `__dinou_layout_sibling_${idx}`);
+        }
+        return item;
+      });
+    }
+    return node;
   }
   if (node.$$typeof === Symbol.for("react.transitional.element")) {
     if (node.props && typeof node.props === "object") {

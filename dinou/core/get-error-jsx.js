@@ -8,7 +8,7 @@ import {
 } from "./get-file-path-and-dynamic-params.js";
 import importModule from "./import-module.js";
 import { asyncRenderJSXToClientJSX } from "./render-jsx-to-client-jsx.js";
-import { getLayoutProps } from "./layout-functions.js";
+import { computeLayoutKeyFromFolder, getLayoutProps } from "./layout-functions.js";
 import { DinouErrorResetWrapper as RawDinouErrorResetWrapper } from "./slot.js";
 
 let _requireErr = null;
@@ -382,7 +382,13 @@ async function getErrorJSX(reqPath, query, error, isDevelopment = false, options
           outermostLayoutApplied = true;
           if (!appliedLayoutKey) {
             const relDir = path.relative(srcFolder, path.dirname(layoutPath)).replace(/\\/g, "/");
-            appliedLayoutKey = relDir === "" ? "/" : "/" + relDir;
+            const rawFolderSegs = relDir.split("/").filter(Boolean);
+            const { layoutRoutePath } = computeLayoutKeyFromFolder(
+              rawFolderSegs,
+              reqSegments,
+              dParams
+            );
+            appliedLayoutKey = layoutRoutePath;
           }
         } catch (layoutErr) {
           console.warn(

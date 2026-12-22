@@ -43,6 +43,9 @@ import {
   getDinouConfig,
   clearDinouConfigCache,
   isWatchedDinouConfigOrSetupFile,
+  isTrackedDinouConfigDependency,
+  getDinouConfigTrackedDepsCount,
+  isDinouConfigLoadFailed,
 } from "../core/load-dinou-config.js";
 import { resolveSetupFiles } from "../core/resolve-setup-files.js";
 import {
@@ -229,6 +232,7 @@ async function executeSetupFilesInDevProcess(files) {
 
 // Resolve and execute setupFiles immediately before any compilation
 const dinouConfig = await getDinouConfig();
+let lastDinouConfigLoadFailed = isDinouConfigLoadFailed(dinouConfig);
 const setupFiles = resolveSetupFiles(projectRoot, dinouConfig);
 if (setupFiles.length > 0) {
   console.log(`  🔌 [Dinou Setup] Executing setup files (${setupFiles.length}):`, setupFiles.map((f) => path.relative(projectRoot, f)).join(", "));
@@ -2763,6 +2767,15 @@ srcWatcher.on("all", (event, fullPath) => {
   logTimeline(`File change detected: ${event} ${path.basename(fullPath)}`);
   const isDirEvt = event === "addDir" || event === "unlinkDir";
   const isEscapedPath = isUnderscoreEscapedSrcPath(fullPath, projectRoot, { isDirectory: isDirEvt });
+  if (!isDirEvt) {
+    const isConfigDep = isTrackedDinouConfigDependency(fullPath, projectRoot);
+    const shouldRecoverFailedConfig =
+      lastDinouConfigLoadFailed && getDinouConfigTrackedDepsCount(projectRoot) === 0;
+    if (isConfigDep || shouldRecoverFailedConfig) {
+      scheduleDinouConfigReload(fullPath);
+      if (pendingSrcChanges.size === 0) return;
+    }
+  }
   if (!isEscapedPath && event !== "addDir") {
     pendingSrcChanges.set(path.resolve(fullPath), event);
   }
@@ -3016,6 +3029,7 @@ async function triggerDinouConfigReload(fullPath) {
       const cfgName = fullPath ? path.basename(fullPath) : "dinou.config";
       clearDinouConfigCache(projectRoot);
       const nextConfig = await getDinouConfig(projectRoot);
+      lastDinouConfigLoadFailed = isDinouConfigLoadFailed(nextConfig);
       for (const k of Object.keys(dinouConfig)) {
         delete dinouConfig[k];
       }
