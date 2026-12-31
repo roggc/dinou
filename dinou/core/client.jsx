@@ -20,6 +20,10 @@ import { createFromFetch } from "@roggc/react-server-dom-esm/client";
 import { hydrateRoot } from "react-dom/client";
 import { RouterContext } from "./navigation.js";
 import { resolveUrl, isExternalUrl } from "./navigation-utils.js";
+import {
+  markTentativeUnload,
+  registerConfirmedUnloadHook,
+} from "./unload-guard.js";
 import { createServerFunctionProxy } from "./server-function-proxy.js";
 import {
   DinouPageContext,
@@ -588,8 +592,7 @@ const abortAwareFetch = (url, init = {}, navSignal = null) => {
 };
 
 if (typeof window !== "undefined") {
-  const markDocumentUnloading = () => {
-    window.__DINOU_STATIC_EXPORT_UNLOADING__ = true;
+  const abortActiveClientFetches = () => {
     for (const controller of activeClientFetchControllers) {
       try {
         controller.abort();
@@ -597,13 +600,10 @@ if (typeof window !== "undefined") {
     }
     activeClientFetchControllers.clear();
   };
-  window.addEventListener("beforeunload", markDocumentUnloading);
-  window.addEventListener("pagehide", markDocumentUnloading);
-  window.addEventListener("pageshow", (event) => {
-    if (event && event.persisted) {
-      window.__DINOU_STATIC_EXPORT_UNLOADING__ = false;
-    }
-  });
+  // Abort active client RSC fetches ONLY on confirmed `pagehide` (never on
+  // cancellable `beforeunload`, so cancelling a reload does not kill in-flight
+  // requests or permanently deadlock the document).
+  registerConfirmedUnloadHook(abortActiveClientFetches);
   window.addEventListener("unhandledrejection", (event) => {
     if (isStaticExportUnloading() || isNavigationAbortError(event?.reason)) {
       event.preventDefault();
@@ -632,7 +632,8 @@ if (typeof window !== "undefined") {
     if (!href || /^(?:mailto:|tel:|javascript:|#)/i.test(href.trim())) return;
     const finalPath = resolveUrl(href, window.location.pathname);
     if (!isExternalUrl(finalPath) && isHashChangeOnly(finalPath)) return;
-    markDocumentUnloading();
+    markTentativeUnload("click");
+    abortActiveClientFetches();
   });
 }
 
@@ -765,7 +766,7 @@ const executeRscRedirect = (redirectUrl) => {
   if (!redirectUrl || typeof window === "undefined") return;
   const safeTarget = sanitizeRedirectUrl(redirectUrl) || "/";
   if (/^https?:\/\//i.test(safeTarget) || !window.__DINOU_ROUTER_NAVIGATE__) {
-    window.__DINOU_STATIC_EXPORT_UNLOADING__ = true;
+    markTentativeUnload("navigation");
     window.location.href = safeTarget;
     return;
   }
@@ -1158,7 +1159,7 @@ const getPagePayload = (route, isPrefetch = false, version = 0) => {
         ) {
           untrackActiveNavEntry();
           if (!isPrefetch && !isInitialHydration) {
-            window.__DINOU_STATIC_EXPORT_UNLOADING__ = true;
+            markTentativeUnload("navigation");
             window.location.replace(url);
           } else {
             pageCache.delete(url);
@@ -1992,7 +1993,7 @@ function Router() {
       if (!sanitizeRedirectUrl(finalPath)) {
         return;
       }
-      window.__DINOU_STATIC_EXPORT_UNLOADING__ = true;
+      markTentativeUnload("navigation");
       if (options.replace) {
         window.location.replace(finalPath);
       } else {

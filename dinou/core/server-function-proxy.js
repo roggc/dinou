@@ -3,6 +3,10 @@ import {
   encodeServerFunctionArgs,
   createBinarySafeFlightFilterStream,
 } from "./server-function-codec.js";
+import {
+  markTentativeUnload,
+  registerConfirmedUnloadHook,
+} from "./unload-guard.js";
 
 function isSafeRedirect(url) {
   if (typeof url !== "string" || url.length === 0) return false;
@@ -42,7 +46,7 @@ function executeRedirect(url) {
   if (isInternal && typeof window !== "undefined" && window.__DINOU_ROUTER_NAVIGATE__) {
     window.__DINOU_ROUTER_NAVIGATE__(safeUrl, { fresh: true });
   } else if (typeof window !== "undefined") {
-    window.__DINOU_STATIC_EXPORT_UNLOADING__ = true;
+    markTentativeUnload("navigation");
     window.location.href = safeUrl;
   }
 }
@@ -56,7 +60,6 @@ if (
 ) {
   window.__DINOU_SF_UNLOAD_HOOKED__ = true;
   const abortInFlightServerFunctions = () => {
-    window.__DINOU_STATIC_EXPORT_UNLOADING__ = true;
     for (const controller of activeServerFunctionControllers) {
       try {
         controller.abort();
@@ -64,13 +67,12 @@ if (
     }
     activeServerFunctionControllers.clear();
   };
-  window.addEventListener("beforeunload", abortInFlightServerFunctions);
-  window.addEventListener("pagehide", abortInFlightServerFunctions);
-  window.addEventListener("pageshow", (event) => {
-    if (event && event.persisted) {
-      window.__DINOU_STATIC_EXPORT_UNLOADING__ = false;
-    }
-  });
+  // Abort in-flight Server Functions ONLY on confirmed `pagehide`.
+  // During a real un-prompted navigation in WebKit, `window.__DINOU_STATIC_EXPORT_UNLOADING__`
+  // is already set tentatively by `unload-guard.js`, so mid-flight network cuts
+  // between `beforeunload` and `pagehide` are still swallowed cleanly on fetch catch.
+  // If the user cancels a `beforeunload` prompt, active mutations survive intact.
+  registerConfirmedUnloadHook(abortInFlightServerFunctions);
 }
 
 export function createServerFunctionProxy(id) {

@@ -109,6 +109,73 @@ async function isDynamicRoute(revalidate, params) {
   return typeof revalidate === "number" && revalidate < 1;
 }
 
+/**
+ * Resolves static-path expansion sources for a dynamic folder (`[param]`,
+ * `[[param]]`, `[...param]`, `[[...param]]`) while keeping page-level and
+ * layout-level `revalidate` / `getStaticPaths` independent.
+ *
+ * A dynamic sibling `page_functions.ts` (`revalidate = 0`) must NEVER block a
+ * static `layout_functions.ts` from expanding `getStaticPaths` for the static
+ * layout and any static descendant pages.
+ */
+async function resolveDynamicSegmentExpansion(
+  dynamicPath,
+  pagePath,
+  pageFunctionsPath,
+  layoutPath,
+) {
+  const isLocalPage = Boolean(pagePath && path.dirname(pagePath) === dynamicPath);
+  const hasLocalLayout = Boolean(layoutPath && path.dirname(layoutPath) === dynamicPath);
+
+  let pageGetStaticPaths;
+  let pageRevalidate;
+  if (isLocalPage && pageFunctionsPath && path.dirname(pageFunctionsPath) === dynamicPath) {
+    const module = await importModule(pageFunctionsPath);
+    const defMod = module.default?.default ? module.default.default : module.default;
+    pageGetStaticPaths = module.getStaticPaths || defMod?.getStaticPaths;
+    pageRevalidate = module.revalidate ?? defMod?.revalidate;
+  }
+
+  let layoutGetStaticPaths;
+  let layoutRevalidate;
+  const lfPath = hasLocalLayout ? getLayoutFunctionsPath(dynamicPath) : null;
+  if (lfPath) {
+    const lmod = await importModule(lfPath);
+    const ldefMod = lmod.default?.default ? lmod.default.default : lmod.default;
+    layoutGetStaticPaths = lmod.getStaticPaths || ldefMod?.getStaticPaths;
+    layoutRevalidate = lmod.revalidate ?? ldefMod?.revalidate;
+  }
+
+  // Effective revalidate for the local page falls back to layoutRevalidate only
+  // when the local page did not declare its own revalidate.
+  const effectivePageRevalidate =
+    pageRevalidate !== undefined ? pageRevalidate : layoutRevalidate;
+
+  const canExpandForPage =
+    isLocalPage && !(await isDynamicRoute(effectivePageRevalidate));
+  const canExpandForLayout =
+    hasLocalLayout && !(await isDynamicRoute(layoutRevalidate));
+
+  const sources = [];
+  if (canExpandForPage && pageGetStaticPaths) {
+    sources.push({ getStaticPaths: pageGetStaticPaths, layoutOnly: false });
+    if (
+      canExpandForLayout &&
+      layoutGetStaticPaths &&
+      layoutGetStaticPaths !== pageGetStaticPaths
+    ) {
+      // Extra paths provided ONLY by layout_functions.getStaticPaths expand the
+      // static layout and static descendant routes without pre-rendering the
+      // local index page outside its own page_functions.getStaticPaths.
+      sources.push({ getStaticPaths: layoutGetStaticPaths, layoutOnly: true });
+    }
+  } else if ((canExpandForPage || canExpandForLayout) && layoutGetStaticPaths) {
+    sources.push({ getStaticPaths: layoutGetStaticPaths, layoutOnly: false });
+  }
+
+  return { sources };
+}
+
 
 /**
  * Compiles all static pages in the application.
@@ -204,28 +271,6 @@ async function buildStaticPages(onProgress = null) {
             segments.length,
           );
 
-          let revalidate, getStaticPaths;
-          if (pageFunctionsPath) {
-            const module = await importModule(pageFunctionsPath);
-            const defMod = module.default?.default ? module.default.default : module.default;
-            getStaticPaths = module.getStaticPaths || defMod?.getStaticPaths;
-            revalidate = module.revalidate ?? defMod?.revalidate;
-          }
-          const lfPath = getLayoutFunctionsPath(dynamicPath);
-          if (lfPath) {
-            const lmod = await importModule(lfPath);
-            const ldefMod = lmod.default?.default ? lmod.default.default : lmod.default;
-            const lmodGetStaticPaths = lmod.getStaticPaths || ldefMod?.getStaticPaths;
-            const lmodRevalidate = lmod.revalidate ?? ldefMod?.revalidate;
-            if (!getStaticPaths && lmodGetStaticPaths) {
-              getStaticPaths = lmodGetStaticPaths;
-            }
-            if (revalidate === undefined && lmodRevalidate !== undefined) {
-              revalidate = lmodRevalidate;
-            }
-          }
-          const isLocalPage =
-            pagePath && path.dirname(pagePath) === dynamicPath;
           const [layoutPath] = getFilePathAndDynamicParams(
             segments,
             {},
@@ -236,9 +281,13 @@ async function buildStaticPages(onProgress = null) {
             undefined,
             segments.length,
           );
-          const hasLocalLayout =
-            layoutPath && path.dirname(layoutPath) === dynamicPath;
-          if ((isLocalPage || hasLocalLayout) && !(await isDynamicRoute(revalidate))) {
+          const { sources } = await resolveDynamicSegmentExpansion(
+            dynamicPath,
+            pagePath,
+            pageFunctionsPath,
+            layoutPath,
+          );
+          if (sources.length > 0) {
             if (process.env.DINOU_DEBUG) {
               console.log(
                 `Found optional catch-all route: ${segments.join("/") ?? ""
@@ -246,10 +295,12 @@ async function buildStaticPages(onProgress = null) {
               );
             }
             try {
-              if (getStaticPaths) {
+              const seenSegmentKeys = new Set();
+              for (const { getStaticPaths, layoutOnly } of sources) {
                 const paths = await (typeof getStaticPaths === "function"
                   ? getStaticPaths()
                   : getStaticPaths);
+                if (!Array.isArray(paths)) continue;
                 for (const pathItem of paths) {
                   // 1. Preparation of Structure and Extraction
                   const currentStructure = [...dynamicStructure, paramName];
@@ -310,6 +361,10 @@ async function buildStaticPages(onProgress = null) {
                     .filter((s) => s !== undefined && s !== null && s !== "")
                     .map((s) => String(s));
 
+                  const segKey = validSegmentsToAdd.join("\0");
+                  if (seenSegmentKeys.has(segKey)) continue;
+                  seenSegmentKeys.add(segKey);
+
                   // 🛡️ 4. PARAMS PREPARATION & NORMALIZATION
                   const paramsToAdd = isObject
                     ? { ...pathItem } // Clone to avoid mutation
@@ -332,12 +387,14 @@ async function buildStaticPages(onProgress = null) {
                       dynamicPath,
                       [...segments, ...validSegmentsToAdd],
                       { ...params, ...paramsToAdd },
+                      [],
+                      layoutOnly,
                     )),
                   );
                 }
               }
             } catch (err) {
-              console.error(`Error loading ${pagePath}:`, err);
+              console.error(`Error loading ${pagePath || layoutPath}:`, err);
             }
           } else {
             // ⚠️ IMPORTANT: Update the history in the recursion
@@ -375,28 +432,6 @@ async function buildStaticPages(onProgress = null) {
             segments.length,
           );
 
-          let revalidate, getStaticPaths;
-          if (pageFunctionsPath) {
-            const module = await importModule(pageFunctionsPath);
-            const defMod = module.default?.default ? module.default.default : module.default;
-            getStaticPaths = module.getStaticPaths || defMod?.getStaticPaths;
-            revalidate = module.revalidate ?? defMod?.revalidate;
-          }
-          const lfPath = getLayoutFunctionsPath(dynamicPath);
-          if (lfPath) {
-            const lmod = await importModule(lfPath);
-            const ldefMod = lmod.default?.default ? lmod.default.default : lmod.default;
-            const lmodGetStaticPaths = lmod.getStaticPaths || ldefMod?.getStaticPaths;
-            const lmodRevalidate = lmod.revalidate ?? ldefMod?.revalidate;
-            if (!getStaticPaths && lmodGetStaticPaths) {
-              getStaticPaths = lmodGetStaticPaths;
-            }
-            if (revalidate === undefined && lmodRevalidate !== undefined) {
-              revalidate = lmodRevalidate;
-            }
-          }
-          const isLocalPage =
-            pagePath && path.dirname(pagePath) === dynamicPath;
           const [layoutPath] = getFilePathAndDynamicParams(
             segments,
             {},
@@ -407,9 +442,13 @@ async function buildStaticPages(onProgress = null) {
             undefined,
             segments.length,
           );
-          const hasLocalLayout =
-            layoutPath && path.dirname(layoutPath) === dynamicPath;
-          if ((isLocalPage || hasLocalLayout) && !(await isDynamicRoute(revalidate))) {
+          const { sources } = await resolveDynamicSegmentExpansion(
+            dynamicPath,
+            pagePath,
+            pageFunctionsPath,
+            layoutPath,
+          );
+          if (sources.length > 0) {
             if (process.env.DINOU_DEBUG) {
               console.log(
                 `Found catch-all route: ${segments.join("/") ?? ""
@@ -417,10 +456,12 @@ async function buildStaticPages(onProgress = null) {
               );
             }
             try {
-              if (getStaticPaths) {
+              const seenSegmentKeys = new Set();
+              for (const { getStaticPaths, layoutOnly } of sources) {
                 const paths = await (typeof getStaticPaths === "function"
                   ? getStaticPaths()
                   : getStaticPaths);
+                if (!Array.isArray(paths)) continue;
                 for (const pathItem of paths) {
                   const currentStructure = [...dynamicStructure, paramName];
                   const isObject =
@@ -460,6 +501,10 @@ async function buildStaticPages(onProgress = null) {
                     .filter((s) => s !== undefined && s !== null && s !== "")
                     .map((s) => String(s));
 
+                  const segKey = validSegmentsToAdd.join("\0");
+                  if (seenSegmentKeys.has(segKey)) continue;
+                  seenSegmentKeys.add(segKey);
+
                   const paramsToAdd = isObject
                     ? pathItem
                     : { [paramName]: pathItem };
@@ -469,12 +514,14 @@ async function buildStaticPages(onProgress = null) {
                       dynamicPath,
                       [...segments, ...validSegmentsToAdd], // Use the filtered version
                       { ...params, ...paramsToAdd },
+                      [],
+                      layoutOnly,
                     )),
                   );
                 }
               }
             } catch (err) {
-              console.error(`Error loading ${pagePath}:`, err);
+              console.error(`Error loading ${pagePath || layoutPath}:`, err);
             }
           } else {
             // ⚠️ IMPORTANT: Update the history
@@ -512,28 +559,6 @@ async function buildStaticPages(onProgress = null) {
             segments.length,
           );
 
-          let revalidate, getStaticPaths;
-          if (pageFunctionsPath) {
-            const module = await importModule(pageFunctionsPath);
-            const defMod = module.default?.default ? module.default.default : module.default;
-            getStaticPaths = module.getStaticPaths || defMod?.getStaticPaths;
-            revalidate = module.revalidate ?? defMod?.revalidate;
-          }
-          const lfPath = getLayoutFunctionsPath(dynamicPath);
-          if (lfPath) {
-            const lmod = await importModule(lfPath);
-            const ldefMod = lmod.default?.default ? lmod.default.default : lmod.default;
-            const lmodGetStaticPaths = lmod.getStaticPaths || ldefMod?.getStaticPaths;
-            const lmodRevalidate = lmod.revalidate ?? ldefMod?.revalidate;
-            if (!getStaticPaths && lmodGetStaticPaths) {
-              getStaticPaths = lmodGetStaticPaths;
-            }
-            if (revalidate === undefined && lmodRevalidate !== undefined) {
-              revalidate = lmodRevalidate;
-            }
-          }
-          const isLocalPage =
-            pagePath && path.dirname(pagePath) === dynamicPath;
           const [layoutPath] = getFilePathAndDynamicParams(
             segments,
             {},
@@ -544,9 +569,13 @@ async function buildStaticPages(onProgress = null) {
             undefined,
             segments.length,
           );
-          const hasLocalLayout =
-            layoutPath && path.dirname(layoutPath) === dynamicPath;
-          if ((isLocalPage || hasLocalLayout) && !(await isDynamicRoute(revalidate))) {
+          const { sources } = await resolveDynamicSegmentExpansion(
+            dynamicPath,
+            pagePath,
+            pageFunctionsPath,
+            layoutPath,
+          );
+          if (sources.length > 0) {
             if (process.env.DINOU_DEBUG) {
               console.log(
                 `Found optional dynamic route: ${segments.join("/") ?? ""
@@ -554,10 +583,12 @@ async function buildStaticPages(onProgress = null) {
               );
             }
             try {
-              if (getStaticPaths) {
+              const seenSegmentKeys = new Set();
+              for (const { getStaticPaths, layoutOnly } of sources) {
                 const paths = await (typeof getStaticPaths === "function"
                   ? getStaticPaths()
                   : getStaticPaths);
+                if (!Array.isArray(paths)) continue;
                 for (const pathItem of paths) {
                   // 1. Preparation of Structure and Extraction
                   const currentStructure = [...dynamicStructure, paramName];
@@ -609,6 +640,10 @@ async function buildStaticPages(onProgress = null) {
                     .filter((s) => s !== undefined && s !== null && s !== "")
                     .map((s) => String(s));
 
+                  const segKey = validSegmentsToAdd.join("\0");
+                  if (seenSegmentKeys.has(segKey)) continue;
+                  seenSegmentKeys.add(segKey);
+
                   // 🛡️ 4. PARAMS PREPARATION
                   // Here we DO NOT normalize to [], because it is a single parameter.
                   // undefined stays as undefined.
@@ -621,12 +656,14 @@ async function buildStaticPages(onProgress = null) {
                       dynamicPath,
                       [...segments, ...validSegmentsToAdd],
                       { ...params, ...paramsToAdd },
+                      [],
+                      layoutOnly,
                     )),
                   );
                 }
               }
             } catch (err) {
-              console.error(`Error loading ${pagePath}:`, err);
+              console.error(`Error loading ${pagePath || layoutPath}:`, err);
             }
           } else {
             // ⚠️ IMPORTANT: Update the history
@@ -663,30 +700,6 @@ async function buildStaticPages(onProgress = null) {
             undefined,
             segments.length,
           );
-          let dynamic;
-          let getStaticPaths;
-          let revalidate;
-          if (pageFunctionsPath) {
-            const module = await importModule(pageFunctionsPath);
-            const defMod = module.default?.default ? module.default.default : module.default;
-            getStaticPaths = module.getStaticPaths || defMod?.getStaticPaths;
-            revalidate = module.revalidate ?? defMod?.revalidate;
-          }
-          const lfPath = getLayoutFunctionsPath(dynamicPath);
-          if (lfPath) {
-            const lmod = await importModule(lfPath);
-            const ldefMod = lmod.default?.default ? lmod.default.default : lmod.default;
-            const lmodGetStaticPaths = lmod.getStaticPaths || ldefMod?.getStaticPaths;
-            const lmodRevalidate = lmod.revalidate ?? ldefMod?.revalidate;
-            if (!getStaticPaths && lmodGetStaticPaths) {
-              getStaticPaths = lmodGetStaticPaths;
-            }
-            if (revalidate === undefined && lmodRevalidate !== undefined) {
-              revalidate = lmodRevalidate;
-            }
-          }
-          const isLocalPage =
-            pagePath && path.dirname(pagePath) === dynamicPath;
           const [layoutPath] = getFilePathAndDynamicParams(
             segments,
             {},
@@ -697,19 +710,25 @@ async function buildStaticPages(onProgress = null) {
             undefined,
             segments.length,
           );
-          const hasLocalLayout =
-            layoutPath && path.dirname(layoutPath) === dynamicPath;
-          if ((isLocalPage || hasLocalLayout) && !(await isDynamicRoute(revalidate))) {
+          const { sources } = await resolveDynamicSegmentExpansion(
+            dynamicPath,
+            pagePath,
+            pageFunctionsPath,
+            layoutPath,
+          );
+          if (sources.length > 0) {
             if (process.env.DINOU_DEBUG) {
               console.log(
                 `Found dynamic route: ${segments.join("/") ?? ""}/[${paramName}]`,
               );
             }
             try {
-              if (getStaticPaths) {
+              const seenSegmentKeys = new Set();
+              for (const { getStaticPaths, layoutOnly } of sources) {
                 const paths = await (typeof getStaticPaths === "function"
                   ? getStaticPaths()
                   : getStaticPaths);
+                if (!Array.isArray(paths)) continue;
                 for (const pathItem of paths) {
                   const currentStructure = [...dynamicStructure, paramName];
                   const isObject =
@@ -765,6 +784,10 @@ async function buildStaticPages(onProgress = null) {
                     .filter((s) => s !== undefined && s !== null && s !== "")
                     .map((s) => String(s));
 
+                  const segKey = validSegmentsToAdd.join("\0");
+                  if (seenSegmentKeys.has(segKey)) continue;
+                  seenSegmentKeys.add(segKey);
+
                   const paramsToAdd = isObject
                     ? pathItem
                     : { [paramName]: pathItem };
@@ -774,12 +797,14 @@ async function buildStaticPages(onProgress = null) {
                       dynamicPath,
                       [...segments, ...validSegmentsToAdd],
                       { ...params, ...paramsToAdd },
+                      [],
+                      layoutOnly,
                     )),
                   );
                 }
               }
             } catch (err) {
-              console.error(`Error loading ${pagePath}:`, err);
+              console.error(`Error loading ${pagePath || layoutPath}:`, err);
             }
           } else {
             pages.push(
@@ -815,22 +840,30 @@ async function buildStaticPages(onProgress = null) {
               undefined,
               segments.length,
             );
-            let revalidate;
-            let getStaticPaths;
-            if (pageFunctionsPath) {
-              const module = await importModule(pageFunctionsPath);
-              const defMod = module.default?.default ? module.default.default : module.default;
-              getStaticPaths = module.getStaticPaths || defMod?.getStaticPaths;
-              revalidate = module.revalidate ?? defMod?.revalidate;
-            }
-            const isLocalPage =
-              pagePath && path.dirname(pagePath) === dynamicPath;
-            if (isLocalPage && !(await isDynamicRoute(revalidate, getStaticPaths ? undefined : params))) {
+            const [layoutPath] = getFilePathAndDynamicParams(
+              segments,
+              {},
+              dynamicPath,
+              "layout",
+              true,
+              true,
+              undefined,
+              segments.length,
+            );
+            const { sources } = await resolveDynamicSegmentExpansion(
+              dynamicPath,
+              pagePath,
+              pageFunctionsPath,
+              layoutPath,
+            );
+            if (sources.length > 0) {
               try {
-                if (getStaticPaths) {
+                const seenSegmentKeys = new Set();
+                for (const { getStaticPaths, layoutOnly } of sources) {
                   const paths = await (typeof getStaticPaths === "function"
                     ? getStaticPaths()
                     : getStaticPaths);
+                  if (!Array.isArray(paths)) continue;
                   for (const pathItem of paths) {
                     const currentStructure = dynamicStructure;
                     const dynamicKeys = currentStructure.filter((k) => typeof k === "string");
@@ -875,6 +908,10 @@ async function buildStaticPages(onProgress = null) {
                       .filter((s) => s !== undefined && s !== null && s !== "")
                       .map((s) => String(s));
 
+                    const segKey = validSegmentsToAdd.join("\0");
+                    if (seenSegmentKeys.has(segKey)) continue;
+                    seenSegmentKeys.add(segKey);
+
                     const paramsToAdd = isObject
                       ? pathItem
                       : targetParamName
@@ -886,12 +923,14 @@ async function buildStaticPages(onProgress = null) {
                         dynamicPath,
                         [...segments, ...validSegmentsToAdd, entry.name],
                         { ...params, ...paramsToAdd },
+                        [],
+                        layoutOnly,
                       )),
                     );
                   }
                 }
               } catch (err) {
-                console.error(`Error loading ${pagePath}:`, err);
+                console.error(`Error loading ${pagePath || layoutPath}:`, err);
               }
             } else {
               pages.push(

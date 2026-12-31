@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [10.3.2] - 2026-12-30
+
+### Fixed
+
+- **Unified tentative/confirmed document unload controller to prevent stuck unload state after cancelled `beforeunload` prompts (`dinou/core/unload-guard.js`, `dinou/core/handler.js`, `dinou/core/ppr-runtime.js`, `dinou/core/client.jsx`, `dinou/core/client-webpack.jsx`, `dinou/core/server-function-proxy.js`, `dinou/core/server-function-proxy-webpack.js`, `dinou/core/client-redirect.jsx`)**:
+  - Replaced scattered `window.__DINOU_STATIC_EXPORT_UNLOADING__ = true` assignments with a single shared state machine (`window.__DINOU_UNLOAD_CTRL__`, injected inline via `INLINE_UNLOAD_GUARD_SCRIPT` before `main.js` loads) that distinguishes tentative unloads (`beforeunload`, pre-hydration clicks, fallback redirects) from confirmed unloads (`pagehide`).
+  - Active client RSC fetches and in-flight Server Functions are now aborted only on confirmed `pagehide` via `registerConfirmedUnloadHook()`, so cancelling a `beforeunload` confirmation dialog no longer kills in-flight requests or leaves `window.__DINOU_STATIC_EXPORT_UNLOADING__` permanently stuck `true` (automatically resetting via prompt detection, user interaction, 2s fallback timer, and bfcache `pageshow`).
+- **Unified `layout_functions.getStaticPaths` expansion across dynamic sibling pages and all dynamic bracket patterns in `buildStaticPages` (`dinou/core/build-static-pages.js`)**:
+  - Introduced `resolveDynamicSegmentExpansion()` and applied it uniformly across `[param]`, `[[param]]`, `[...param]`, `[[...param]]`, and deferred static-bridge branches so a static `layout_functions` exporting `getStaticPaths` still expands its concrete segment values and pre-renders static descendant pages even when a sibling `page_functions` is dynamic (`revalidate = 0` or `dynamic = true`).
+  - Deduplicated merged `page_functions` and `layout_functions` static paths via `seenSegmentKeys` and added `layoutOnly` handling so dynamic sibling index pages are skipped during SSG while static layouts and descendants are generated cleanly.
+
 ## [10.3.1] - 2026-12-21
 
 ### Added

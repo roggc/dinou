@@ -36,6 +36,7 @@ import {
   formatRscPushScript,
   formatRscDoneScript,
 } from "./inline-rsc.js";
+import { INLINE_UNLOAD_GUARD_SCRIPT } from "./unload-guard.js";
 
 async function readShellJsonFromStorage(storage, key, platformContext, reqUrl) {
   if (!key) return null;
@@ -1209,8 +1210,8 @@ async function handlePprResume({
         `<script>window.__DINOU_USE_STATIC__ = false; window.__DINOU_PPR__ = true;</script></head>`
       );
     }
-    const unloadGuardSnippet = !shellHtml.includes("__DINOU_UNLOAD_GUARD__")
-      ? ' (function(){if(window.__DINOU_UNLOAD_GUARD__)return;window.__DINOU_UNLOAD_GUARD__=1;var u=function(){window.__DINOU_STATIC_EXPORT_UNLOADING__=true;};window.addEventListener("beforeunload",u);window.addEventListener("pagehide",u);window.addEventListener("pageshow",function(e){if(e&&e.persisted)window.__DINOU_STATIC_EXPORT_UNLOADING__=false;});window.addEventListener("click",function(e){if(e.defaultPrevented||window.__DINOU_ROUTER_NAVIGATE__||e.button!==0||e.metaKey||e.ctrlKey||e.shiftKey||e.altKey)return;var a=e.target&&e.target.closest&&e.target.closest("a");if(!a||(a.target&&a.target!=="_self")||a.hasAttribute("download"))return;var h=a.getAttribute("href");if(!h||/^(?:mailto:|tel:|javascript:|#)/i.test(h.trim()))return;try{var t=new URL(h,location.href);if(t.origin===location.origin&&t.pathname.replace(/\\/$/,"")===location.pathname.replace(/\\/$/,"")&&t.search===location.search&&t.hash)return;}catch(_){}u();});})();'
+    const unloadGuardSnippet = !shellHtml.includes("__DINOU_UNLOAD_CTRL__")
+      ? ` ${INLINE_UNLOAD_GUARD_SCRIPT}`
       : "";
     if (!shellHtml.includes("window.__DINOU_PPR_RESUME__")) {
       if (/window\.__DINOU_PPR__\s*=\s*true;?/.test(shellHtml)) {
@@ -1452,7 +1453,7 @@ async function handlePprResume({
             } catch {}
           }
           const safeTarget = safeJsonForInlineScript(isValidPprRel || isValidPprExt ? rawLoc : "/");
-          const redirectScript = `\n<script>(function(){try{window.__DINOU_STATIC_EXPORT_UNLOADING__=true;window.location.replace(${safeTarget});}catch(_){window.__DINOU_STATIC_EXPORT_UNLOADING__=true;window.location.href=${safeTarget};}})();</script>\n`;
+          const redirectScript = `\n<script>(function(){var m=function(){if(window.__DINOU_UNLOAD_CTRL__){window.__DINOU_UNLOAD_CTRL__.markTentative("navigation");}else{window.__DINOU_STATIC_EXPORT_UNLOADING__=true;}};try{m();window.location.replace(${safeTarget});}catch(_){m();window.location.href=${safeTarget};}})();</script>\n`;
           didEmitRedirect = true;
           await safeWrite(redirectScript);
           return;

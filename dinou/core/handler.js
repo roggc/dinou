@@ -53,6 +53,7 @@ import {
 } from "./manifest-provider.js";
 import { pipeRSC, renderRSCStream, isEdgeRuntime } from "./rsc-renderer.js";
 import { decodeServerFunctionArgs } from "./server-function-codec.js";
+import { INLINE_UNLOAD_GUARD_SCRIPT } from "./unload-guard.js";
 import {
   resolveCspNonce,
   applyCspNonceToHtmlResponse,
@@ -1648,7 +1649,7 @@ function createRequestContext(simReq, resBridge, platformContext = {}, dynamicSt
         const finalUrl = isAllowedRedirectTarget(resolvedUrl) ? resolvedUrl : "/";
         if (context) context._redirectLocation = finalUrl;
         const safeUrl = JSON.stringify(finalUrl);
-        resBridge.write(`<script>window.__DINOU_STATIC_EXPORT_UNLOADING__ = true; window.location.href = ${safeUrl};</script>`);
+        resBridge.write(`<script>(function(){if(window.__DINOU_UNLOAD_CTRL__){window.__DINOU_UNLOAD_CTRL__.markTentative("navigation");}else{window.__DINOU_STATIC_EXPORT_UNLOADING__=true;}window.location.href=${safeUrl};})();</script>`);
         resBridge.end();
         return;
       }
@@ -5761,8 +5762,7 @@ async function handleRequestInner(request, platformContext = {}, cspNonceHolder 
                     controller.close();
                   },
                 });
-              let bootstrapScriptContent =
-                `(function(){if(window.__DINOU_UNLOAD_GUARD__)return;window.__DINOU_UNLOAD_GUARD__=1;var u=function(){window.__DINOU_STATIC_EXPORT_UNLOADING__=true;};window.addEventListener("beforeunload",u);window.addEventListener("pagehide",u);window.addEventListener("pageshow",function(e){if(e&&e.persisted)window.__DINOU_STATIC_EXPORT_UNLOADING__=false;});window.addEventListener("click",function(e){if(e.defaultPrevented||window.__DINOU_ROUTER_NAVIGATE__||e.button!==0||e.metaKey||e.ctrlKey||e.shiftKey||e.altKey)return;var a=e.target&&e.target.closest&&e.target.closest("a");if(!a||(a.target&&a.target!=="_self")||a.hasAttribute("download"))return;var h=a.getAttribute("href");if(!h||/^(?:mailto:|tel:|javascript:|#)/i.test(h.trim()))return;try{var t=new URL(h,location.href);if(t.origin===location.origin&&t.pathname.replace(/\\/$/,"")===location.pathname.replace(/\\/$/,"")&&t.search===location.search&&t.hash)return;}catch(_){}u();});})();\n`;
+              let bootstrapScriptContent = `${INLINE_UNLOAD_GUARD_SCRIPT}\n`;
               if (isPprRoute) {
                 bootstrapScriptContent += "window.__DINOU_USE_STATIC__ = false;\nwindow.__DINOU_PPR__ = true;\n";
               } else {
@@ -7261,8 +7261,7 @@ async function handleRequestInner(request, platformContext = {}, cspNonceHolder 
             streamForCache = teed[1];
           }
 
-          let bootstrapScriptContent =
-            `(function(){if(window.__DINOU_UNLOAD_GUARD__)return;window.__DINOU_UNLOAD_GUARD__=1;var u=function(){window.__DINOU_STATIC_EXPORT_UNLOADING__=true;};window.addEventListener("beforeunload",u);window.addEventListener("pagehide",u);window.addEventListener("pageshow",function(e){if(e&&e.persisted)window.__DINOU_STATIC_EXPORT_UNLOADING__=false;});window.addEventListener("click",function(e){if(e.defaultPrevented||window.__DINOU_ROUTER_NAVIGATE__||e.button!==0||e.metaKey||e.ctrlKey||e.shiftKey||e.altKey)return;var a=e.target&&e.target.closest&&e.target.closest("a");if(!a||(a.target&&a.target!=="_self")||a.hasAttribute("download"))return;var h=a.getAttribute("href");if(!h||/^(?:mailto:|tel:|javascript:|#)/i.test(h.trim()))return;try{var t=new URL(h,location.href);if(t.origin===location.origin&&t.pathname.replace(/\\/$/,"")===location.pathname.replace(/\\/$/,"")&&t.search===location.search&&t.hash)return;}catch(_){}u();});})();\n`;
+          let bootstrapScriptContent = `${INLINE_UNLOAD_GUARD_SCRIPT}\n`;
           if (shouldCacheISG && !isPprConfig) {
             bootstrapScriptContent += "window.__DINOU_USE_STATIC__ = true;\n";
             bootstrapScriptContent += `window.__DINOU_BUILD_ID__ = "${nowGen}";\n`;

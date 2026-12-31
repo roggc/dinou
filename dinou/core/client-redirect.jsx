@@ -3,6 +3,7 @@
 
 import { useEffect } from "react";
 import { useRouter } from "./navigation.js";
+import { markTentativeUnload } from "./unload-guard.js";
 
 function sanitizeClientRedirectTarget(rawTarget) {
   if (typeof rawTarget !== "string" || rawTarget.length === 0) return "/";
@@ -42,7 +43,7 @@ export function ClientRedirect({ to }) {
       } else if (router && router.replace) {
         router.replace(safeTo);
       } else {
-        window.__DINOU_STATIC_EXPORT_UNLOADING__ = true;
+        markTentativeUnload("navigation");
         window.location.href = safeTo;
       }
     }
